@@ -13,12 +13,15 @@ import {
     type ApolloTopResult, type ImportConfig, type LeadImport,
 } from '@/utils/outreachApi';
 import { categoryLabel } from './constants';
+import OpenDataUpload from './OpenDataUpload';
 
 const PLACE_COUNTS = [50, 100, 200, 500, 1000];
 const APOLLO_COUNTS = [5, 10, 25];
 const POLL_MS = 15000;
-// Keep checking a finished import while its websites are still being read.
-const ENRICH_WATCH_MS = 60 * 60 * 1000;
+// Keep checking a finished import while its websites are still being read;
+// a free list of thousands takes a few hours at three sites at a time.
+const ENRICH_WATCH_MS = 3 * 60 * 60 * 1000;
+const FREE_LIST = 'overture';
 
 const money = (value: number) => `$${value.toFixed(2)}`;
 
@@ -40,7 +43,10 @@ function JobRow({ job, onResume }: { job: LeadImport; onResume: (id: string) => 
                     {job.query ? <span className="text-gray-500"> · “{job.query}”</span> : null}
                 </div>
                 <div className="text-xs text-gray-500 mt-0.5">
-                    {new Date(`${job.created_at}Z`).toLocaleString()} · up to {job.max_places} places · capped at {money(job.spend_cap_usd)}
+                    {new Date(`${job.created_at}Z`).toLocaleString()} ·{' '}
+                    {job.source === FREE_LIST
+                        ? <>free list, Overture {job.release} · {job.max_places} places{(job.parts ?? 1) > 1 ? ` · part ${job.part} of ${job.parts}` : ''}</>
+                        : <>up to {job.max_places} places · capped at {money(job.spend_cap_usd)}</>}
                 </div>
                 {job.status === 'done' && (
                     <div className="text-xs text-gray-700 mt-1">
@@ -212,6 +218,8 @@ export default function BulkImportPanel({ category, location, query }: {
                     </ul>
                 </div>
             )}
+
+            <OpenDataUpload onImported={(job) => setJobs((current) => [job, ...current])} />
 
             <div className="border-t border-gray-100 pt-4 flex flex-wrap items-end gap-3">
                 <div>

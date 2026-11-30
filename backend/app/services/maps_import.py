@@ -13,7 +13,7 @@ free and follows the same "never send to a guess" rules as everything else.
 import logging
 import math
 import re
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -316,25 +316,45 @@ def item_to_prospect(item: Dict, category: BusinessCategory) -> Optional[Prospec
     )
 
 
-def dedupe_items(items: Iterable[Dict], category: BusinessCategory,
-                 known_place_ids: set, known_phones: set, known_sites: set
-                 ) -> Tuple[List[ProspectCreate], Dict[str, int]]:
+T = TypeVar("T")
+
+
+def _seen(place_id: str, phone: Optional[str], site: Optional[str],
+          place_ids: set, phones: set, sites: set, need_both: bool) -> bool:
+    if place_id in place_ids:
+        return True
+    phone_seen, site_seen = bool(phone and phone in phones), bool(site and site in sites)
+    if not need_both:
+        return phone_seen or site_seen
+    # A shared office phone or a chain's one homepage is not enough on its
+    # own: both have to match, or the one that is there has to.
+    if phone and site:
+        return phone_seen and site_seen
+    return phone_seen or site_seen
+
+
+def dedupe(entries: Iterable[T], to_prospect: Callable[[T], Optional[ProspectCreate]],
+           known_place_ids: set, known_phones: set, known_sites: set, need_both: bool = False
+           ) -> Tuple[List[Tuple[T, ProspectCreate]], Dict[str, int]]:
     """
-    Keep the listings that are new, in order. A listing is a duplicate when its
-    place id, phone number or website page already belongs to a saved prospect
-    or to an earlier listing in this import (search terms overlap).
+    Keep the entries that are new, in order, each with its prospect. An entry
+    is a duplicate when its place id, phone number or website page already
+    belongs to a saved prospect or to an earlier entry in the same batch.
+    With need_both, a place with both a phone and a website is a duplicate
+    only when both match. Entries that convert to None (closed, nameless)
+    are counted as skipped.
     """
     counts = {"found": 0, "duplicates": 0, "skipped": 0}
     place_ids, phones, sites = set(known_place_ids), set(known_phones), set(known_sites)
-    fresh: List[ProspectCreate] = []
-    for item in items:
+    fresh: List[Tuple[T, ProspectCreate]] = []
+    for entry in entries:
         counts["found"] += 1
-        prospect = item_to_prospect(item, category)
+        prospect = to_prospect(entry)
         if prospect is None:
             counts["skipped"] += 1
             continue
         phone, site = phone_key(prospect.phone), page_key(prospect.website)
-        if prospect.place_id in place_ids or (phone and phone in phones) or (site and site in sites):
+        if _seen(prospect.place_id, phone, site, place_ids, phones, sites, need_both):
             counts["duplicates"] += 1
             continue
         place_ids.add(prospect.place_id)
@@ -342,5 +362,14 @@ def dedupe_items(items: Iterable[Dict], category: BusinessCategory,
             phones.add(phone)
         if site:
             sites.add(site)
-        fresh.append(prospect)
+        fresh.append((entry, prospect))
     return fresh, counts
+
+
+def dedupe_items(items: Iterable[Dict], category: BusinessCategory,
+                 known_place_ids: set, known_phones: set, known_sites: set
+                 ) -> Tuple[List[ProspectCreate], Dict[str, int]]:
+    """The new Google Maps listings (search terms overlap, so the batch repeats itself)."""
+    fresh, counts = dedupe(items, lambda item: item_to_prospect(item, category),
+                           known_place_ids, known_phones, known_sites)
+    return [prospect for _, prospect in fresh], counts

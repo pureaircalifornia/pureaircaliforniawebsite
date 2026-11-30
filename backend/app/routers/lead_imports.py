@@ -15,15 +15,17 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field, field_validator
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import BulkWriteError, DuplicateKeyError
 
 from ..config import get_settings
 from ..core.dependencies import get_current_user, require_manager_or_above
 from ..database import get_database, get_prospects_collection
 from ..models.prospect import BusinessCategory
-from ..services import maps_import
-from .lead_scanner import _background_enrich, _new_prospect_document
+from ..services import maps_import, open_places
+from .lead_scanner import _background_enrich, _new_prospect_document, _rescore
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/lead-scanner/imports", tags=["Lead Scanner"])
@@ -206,6 +208,127 @@ async def list_imports(current_user: dict = Depends(get_current_user)):
     return [_public(job) for job in await cursor.to_list(length=RECENT_JOBS)]
 
 
+# ── Free business lists (Overture Maps) ───────────────────────────────
+
+OPEN_DATA_FAILED = ("Saving the list stopped part way. Upload the same file again: "
+                    "places already saved are skipped.")
+OPEN_DATA_BUSY = "Another list is still saving. Wait for it to finish, then upload this one."
+INSERT_BATCH = 500
+DUPLICATE_KEY = 11000
+# Held by the list being saved, so two uploads never both pass the duplicate
+# check (only place ids have a unique index; phones and websites do not).
+OPEN_DATA_KEY = "open-data"
+
+
+async def _hold_open_data_slot(job: dict) -> None:
+    """Record the job as the one list saving now, or refuse with 409."""
+    stale_before = (datetime.utcnow() - STALE_IMPORT).isoformat()
+    holder = await _imports().find_one({"active_key": OPEN_DATA_KEY})
+    if holder and (holder.get("updated_at") or "") < stale_before:
+        # The server stopped part way through saving it.
+        await _mark_failed(holder["id"], OPEN_DATA_FAILED)
+        holder = None
+    if holder:
+        raise HTTPException(status_code=409, detail=OPEN_DATA_BUSY)
+    try:
+        await _imports().insert_one({**job, "active_key": OPEN_DATA_KEY})
+    except DuplicateKeyError as exc:
+        raise HTTPException(status_code=409, detail=OPEN_DATA_BUSY) from exc
+
+
+async def _unread_websites(import_id: str) -> List[str]:
+    """Prospects saved by this job whose website has not been read yet."""
+    cursor = get_prospects_collection().find(
+        {"import_id": import_id, "website": {"$nin": [None, ""]}, "enriched_at": {"$in": [None, ""]}},
+        {"_id": 0, "id": 1})
+    return [p["id"] for p in await cursor.to_list(length=None)]
+
+
+@router.post("/open-data", response_model=dict, status_code=201)
+async def import_open_data(upload: open_places.OpenPlacesUpload, background_tasks: BackgroundTasks,
+                           current_user: dict = Depends(require_manager_or_above)):
+    """
+    Save a free business list cut out of Overture Maps by
+    extract_overture_places.py. Free, so there is no spend to guard; places
+    already saved are skipped, and nothing is emailed.
+    """
+    now = _now()
+    job = {
+        "id": str(uuid.uuid4()),
+        "source": open_places.SOURCE,
+        "release": upload.release,
+        "category": upload.category.value,
+        "location": upload.region,
+        "query": None,
+        "part": upload.part,
+        "parts": upload.parts,
+        "max_places": len(upload.places),
+        "estimate_usd": 0.0,
+        "spend_cap_usd": 0.0,
+        "status": ImportStatus.importing,
+        "counts": {"found": 0, "created": 0, "duplicates": 0, "skipped": 0},
+        "partial": False,
+        "error": None,
+        "started_by": current_user.get("email"),
+        "created_at": now,
+        "updated_at": now,
+        "finished_at": None,
+    }
+    await _hold_open_data_slot(job)
+    try:
+        to_enrich = await _save_open_places(job, upload)
+    except Exception:
+        logger.exception("Saving free business list %s failed", job["id"])
+        await _mark_failed(job["id"], OPEN_DATA_FAILED)
+        # Batches saved before the failure count as duplicates on the
+        # re-upload, so their websites are queued now or never. Tasks added
+        # to background_tasks are dropped when the route raises, so the
+        # error goes back as a response that carries the task.
+        saved = await _unread_websites(job["id"])
+        return JSONResponse(status_code=500, content={"detail": OPEN_DATA_FAILED},
+                            background=BackgroundTask(_enrich_all, saved) if saved else None)
+    if to_enrich:
+        background_tasks.add_task(_enrich_all, to_enrich)
+    return await _progress(await _imports().find_one({"id": job["id"]}))
+
+
+async def _save_open_places(job: dict, upload: open_places.OpenPlacesUpload) -> List[str]:
+    """Save the new places in batches. Returns the new prospects with a website to read."""
+    keys = await _known_keys()
+    fresh, counts = open_places.new_places(upload, keys["place_ids"], keys["phones"], keys["sites"])
+    documents = []
+    for prospect, email in fresh:
+        document = {**_new_prospect_document(prospect), **email,
+                    "source": open_places.SOURCE, "import_id": job["id"]}
+        if email:
+            document["fit_score"] = _rescore(document)
+        documents.append(document)
+
+    collection = get_prospects_collection()
+    for start in range(0, len(documents), INSERT_BATCH):
+        batch = [dict(d) for d in documents[start:start + INSERT_BATCH]]
+        try:
+            await collection.insert_many(batch, ordered=False)
+        except BulkWriteError as exc:
+            errors = exc.details.get("writeErrors", [])
+            if any(error.get("code") != DUPLICATE_KEY for error in errors):
+                raise
+            # Saved from another tab or upload since the duplicate check ran.
+            counts["duplicates"] += len(errors)
+
+    cursor = collection.find({"import_id": job["id"]}, {"_id": 0, "id": 1, "website": 1})
+    mine = await cursor.to_list(length=None)
+    counts["created"] = len(mine)
+    await _imports().update_one({"id": job["id"]}, {"$unset": {"active_key": ""}, "$set": {
+        "status": ImportStatus.done,
+        "counts": counts,
+        "prospect_ids": [p["id"] for p in mine],
+        "updated_at": _now(),
+        "finished_at": _now(),
+    }})
+    return [p["id"] for p in mine if p.get("website")]
+
+
 async def _claim(job: dict) -> bool:
     """Take the job for saving. Only one request wins."""
     result = await _imports().update_one(
@@ -288,7 +411,8 @@ async def refresh_import(import_id: str, background_tasks: BackgroundTasks,
     job = await _imports().find_one({"id": import_id})
     if not job:
         raise HTTPException(status_code=404, detail="Import not found")
-    if job["status"] in (ImportStatus.done, ImportStatus.failed):
+    if job["status"] in (ImportStatus.done, ImportStatus.failed) or job.get("source") == open_places.SOURCE:
+        # A free list has no Apify run to check; it is saved when uploaded.
         return await _progress(job)
     if job["status"] == ImportStatus.starting:
         stale_before = (datetime.utcnow() - STALE_IMPORT).isoformat()
@@ -350,10 +474,7 @@ async def resume_enrichment(import_id: str, background_tasks: BackgroundTasks,
     job = await _imports().find_one({"id": import_id})
     if not job:
         raise HTTPException(status_code=404, detail="Import not found")
-    cursor = get_prospects_collection().find(
-        {"import_id": import_id, "website": {"$nin": [None, ""]}, "enriched_at": {"$in": [None, ""]}},
-        {"_id": 0, "id": 1})
-    pending = [p["id"] for p in await cursor.to_list(length=None)]
+    pending = await _unread_websites(import_id)
     if pending:
         background_tasks.add_task(_enrich_all, pending)
     return {**await _progress(job), "queued": len(pending)}

@@ -179,6 +179,11 @@ export interface LeadImport {
     estimate_usd: number;
     spend_cap_usd: number;
     status: ImportStatus;
+    /** 'overture' for a free business list; absent for a Google Maps scrape. */
+    source?: string;
+    release?: string;
+    part?: number;
+    parts?: number;
     apify_status?: string | null;
     counts: { found: number; created: number; duplicates: number; skipped: number };
     partial: boolean;
@@ -341,6 +346,22 @@ export async function getImportConfig(): Promise<ImportConfig> {
 
 export async function listImports(): Promise<LeadImport[]> {
     return json(await authFetch(`${API_BASE_URL}/lead-scanner/imports`));
+}
+
+/** A business list file written by extract_overture_places.py, as uploaded. */
+export interface OpenPlacesFile {
+    format: 'pac-open-places/1';
+    source: 'overture';
+    release: string;
+    region: string;
+    category: string;
+    part: number;
+    parts: number;
+    places: Array<Record<string, unknown>>;
+}
+
+export async function uploadOpenPlaces(file: OpenPlacesFile): Promise<LeadImport> {
+    return json(await post('/lead-scanner/imports/open-data', file));
 }
 
 export async function startImport(data: {

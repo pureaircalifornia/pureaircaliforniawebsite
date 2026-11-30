@@ -19,7 +19,7 @@ from ..models.prospect import (
     Prospect, ProspectBulkCreate, ProspectCreate, ProspectUpdate, SequenceStatus,
     SEQUENCE_STOP_STATUSES, SUPPRESSED_STATUSES,
 )
-from ..services import apollo_contacts
+from ..services import apollo_contacts, open_places
 from ..services.email_finder import find_emails_for_business
 from ..services.lead_search import search_businesses as search_with_fallback
 from ..services.maps_import import site_key
@@ -31,6 +31,7 @@ router = APIRouter(prefix="/lead-scanner", tags=["Lead Scanner"])
 
 # Enrichment reads up to a dozen pages per site; cap how many sites at once.
 _enrich_semaphore = asyncio.Semaphore(3)
+KEPT_EMAIL_SOURCES = (apollo_contacts.APOLLO_SOURCE, open_places.EMAIL_SOURCE)
 
 
 def _public(prospect: dict) -> dict:
@@ -119,11 +120,13 @@ async def enrich_prospect(prospect_id: str) -> Optional[dict]:
         results = await find_emails_for_business(
             prospect["website"], prospect.get("business_name"), prospect.get("phone"))
 
+    # Addresses from Apollo or a business listing were not on the website, so
+    # reading the website again must not drop them. Old records hold strings.
     found = {e["email"] for e in results["emails"]}
-    from_apollo = [e for e in (prospect.get("found_emails") or [])
-                   if e.get("source") == apollo_contacts.APOLLO_SOURCE and e.get("email") not in found]
+    kept = [e for e in (prospect.get("found_emails") or [])
+            if isinstance(e, dict) and e.get("source") in KEPT_EMAIL_SOURCES and e.get("email") not in found]
     updates = {
-        "found_emails": results["emails"] + from_apollo,
+        "found_emails": results["emails"] + kept,
         "found_contacts": results["contacts"],
         "email_domain": results["domain"],
         "mx_valid": results["mx_valid"],

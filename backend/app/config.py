@@ -52,6 +52,15 @@ class Settings(BaseSettings):
     
     # Google Places API (Lead Scanner)
     GOOGLE_PLACES_API_KEY: Optional[str] = None
+    # Bulk import: Apify's Google Maps scraper lists every business in an area.
+    APIFY_API_TOKEN: Optional[str] = None
+    # Apify stops a run once it has charged this much, whatever was asked for.
+    LEAD_IMPORT_MAX_SPEND_USD: float = 5.0
+    # Imports started in any 24 hours may together spend at most this much.
+    LEAD_IMPORT_DAILY_SPEND_USD: float = 20.0
+    # Apollo finds a named decision maker for the best prospects (paid plan:
+    # the free plan's API refuses people search).
+    APOLLO_API_KEY: Optional[str] = None
 
     # Google Business Profile / Reviews
     GOOGLE_REVIEW_URL: Optional[str] = None  # GBP "leave a review" link

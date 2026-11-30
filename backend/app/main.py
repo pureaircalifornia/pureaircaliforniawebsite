@@ -23,6 +23,7 @@ from .routers import (
     reports_router,
     leads_router,
     lead_scanner_router,
+    lead_imports_router,
     outreach_router,
     outreach_public_router,
     settings_router,
@@ -107,6 +108,7 @@ def create_app() -> FastAPI:
     app.include_router(reports_router, prefix="/api")
     app.include_router(leads_router, prefix="/api")
     app.include_router(lead_scanner_router, prefix="/api")
+    app.include_router(lead_imports_router, prefix="/api")
     app.include_router(outreach_router, prefix="/api")
     app.include_router(outreach_public_router, prefix="/api")
     app.include_router(settings_router, prefix="/api")

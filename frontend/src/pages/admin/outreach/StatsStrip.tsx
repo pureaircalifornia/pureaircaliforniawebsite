@@ -13,6 +13,8 @@ const SETUP: Array<{ key: keyof OutreachStats['readiness']; missing: string }> =
     { key: 'open_tracking_webhook', missing: 'Opens and bounces are not being recorded. Add a Resend webhook and set RESEND_WEBHOOK_SECRET.' },
     { key: 'owner_alerts', missing: 'New inspection requests are not emailed to you. Set OWNER_NOTIFY_EMAIL.' },
     { key: 'google_places', missing: 'The scanner cannot search. Set GOOGLE_PLACES_API_KEY.' },
+    { key: 'bulk_import', missing: 'Bulk import from Google Maps is off. Set APIFY_API_TOKEN on the server.' },
+    { key: 'apollo', missing: 'Apollo decision-maker lookups are off. Set APOLLO_API_KEY (a paid Apollo plan is needed).' },
 ];
 
 function Metric({ label, value, sub }: { label: string; value: string; sub?: string }) {

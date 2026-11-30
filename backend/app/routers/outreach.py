@@ -370,6 +370,8 @@ async def get_outreach_stats(current_user: dict = Depends(get_current_user)):
             "automation_secret": len(settings.CRON_SECRET or "") >= MIN_CRON_SECRET_LENGTH,
             "google_places": bool(settings.GOOGLE_PLACES_API_KEY),
             "owner_alerts": bool(settings.OWNER_NOTIFY_EMAIL),
+            "bulk_import": bool(settings.APIFY_API_TOKEN),
+            "apollo": bool(settings.APOLLO_API_KEY),
         },
     }
 

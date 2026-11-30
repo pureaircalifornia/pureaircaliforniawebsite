@@ -12,15 +12,17 @@ from typing import List, Optional
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from ..core.dependencies import get_current_user
+from ..core.dependencies import get_current_user, require_manager_or_above
 from ..database import get_prospects_collection
 from ..models.prospect import (
     BusinessCategory, OutreachStatus, PlaceSearchRequest, PlaceSearchResult,
     Prospect, ProspectBulkCreate, ProspectCreate, ProspectUpdate, SequenceStatus,
     SEQUENCE_STOP_STATUSES, SUPPRESSED_STATUSES,
 )
+from ..services import apollo_contacts
 from ..services.email_finder import find_emails_for_business
 from ..services.lead_search import search_businesses as search_with_fallback
+from ..services.maps_import import site_key
 from ..services.outreach_sequence import suppress
 from ..services.prospect_quality import score_prospect
 
@@ -117,8 +119,11 @@ async def enrich_prospect(prospect_id: str) -> Optional[dict]:
         results = await find_emails_for_business(
             prospect["website"], prospect.get("business_name"), prospect.get("phone"))
 
+    found = {e["email"] for e in results["emails"]}
+    from_apollo = [e for e in (prospect.get("found_emails") or [])
+                   if e.get("source") == apollo_contacts.APOLLO_SOURCE and e.get("email") not in found]
     updates = {
-        "found_emails": results["emails"],
+        "found_emails": results["emails"] + from_apollo,
         "found_contacts": results["contacts"],
         "email_domain": results["domain"],
         "mx_valid": results["mx_valid"],
@@ -278,6 +283,126 @@ async def find_emails_for_prospect(
     results = await enrich_prospect(prospect_id)
     updated = await collection.find_one({"id": prospect_id})
     return {**(results or {}), "prospect": _public(updated)}
+
+
+# ── Apollo: the named decision maker ──────────────────────────────────
+
+# Filled from Apollo only while empty; see _apollo_lookup.
+GUARDED_CONTACT_FIELDS = ("contact_name", "contact_title", "contact_email")
+
+
+class ApolloTopRequest(BaseModel):
+    limit: int = Field(10, ge=1, le=apollo_contacts.MAX_TOP_LOOKUPS)
+    category: Optional[BusinessCategory] = None
+
+
+def _category_of(prospect: dict) -> BusinessCategory:
+    try:
+        return BusinessCategory(prospect.get("business_category", "other"))
+    except ValueError:
+        return BusinessCategory.other
+
+
+async def _apollo_lookup(prospect: dict) -> dict:
+    """Ask Apollo who to write to, and store it without overwriting anything typed."""
+    domain = site_key(prospect.get("website"))
+    if not domain:
+        raise HTTPException(status_code=400,
+                            detail="This prospect has no website of its own for Apollo to search.")
+    contact = await apollo_contacts.find_decision_maker(domain, _category_of(prospect))
+    collection = get_prospects_collection()
+    latest = await collection.find_one({"id": prospect["id"]}) or prospect
+    updates = apollo_contacts.apply_contact(latest, contact, datetime.utcnow().isoformat())
+    # Contact fields are written only while still empty, checked in the same
+    # write, so nothing typed in the meantime is replaced.
+    for field in GUARDED_CONTACT_FIELDS:
+        if field not in updates:
+            continue
+        fields = {field: updates.pop(field)}
+        if field == "contact_email" and "email_quality" in updates:
+            fields["email_quality"] = updates.pop("email_quality")
+        await collection.update_one({"id": prospect["id"], field: {"$in": [None, ""]}}, {"$set": fields})
+    stored = await collection.find_one({"id": prospect["id"]}) or latest
+    updates["fit_score"] = _rescore({**stored, **updates})
+    await collection.update_one({"id": prospect["id"]}, {"$set": updates})
+    return {"prospect": _public({**stored, **updates}), "contact": contact}
+
+
+async def _claim_for_apollo(prospect_id: str) -> bool:
+    """Mark it checked before paying, so a second click cannot pay for it again."""
+    result = await get_prospects_collection().update_one(
+        {"id": prospect_id, "apollo_checked_at": {"$in": [None, ""]}},
+        {"$set": {"apollo_checked_at": datetime.utcnow().isoformat()}})
+    return bool(result.matched_count)
+
+
+async def _release_apollo_claim(prospect_id: str) -> None:
+    """The lookup never happened (plan, key, credits), so it can be tried again."""
+    await get_prospects_collection().update_one(
+        {"id": prospect_id}, {"$set": {"apollo_checked_at": None}})
+
+
+@router.post("/prospects/{prospect_id}/apollo", response_model=dict)
+async def apollo_lookup_prospect(
+    prospect_id: str,
+    current_user: dict = Depends(require_manager_or_above),
+):
+    """Find this prospect's decision maker in Apollo (about one Apollo credit)."""
+    prospect = await get_prospects_collection().find_one({"id": prospect_id})
+    if not prospect:
+        raise HTTPException(status_code=404, detail="Prospect not found")
+    return await _apollo_lookup(prospect)
+
+
+@router.post("/apollo/top", response_model=dict)
+async def apollo_lookup_top(
+    request: ApolloTopRequest,
+    current_user: dict = Depends(require_manager_or_above),
+):
+    """
+    Look up the best-scoring prospects that still have no named contact, one
+    at a time. Each costs about one Apollo credit. Stops at the first account
+    problem (plan, key, credits, rate limit) and reports what it got so far.
+    """
+    query: dict = {
+        "apollo_checked_at": {"$in": [None, ""]},
+        "contact_name": {"$in": [None, ""]},
+        "website": {"$nin": [None, ""]},
+        "outreach_status": OutreachStatus.not_contacted.value,
+    }
+    if request.category:
+        query["business_category"] = request.category.value
+    # Some saved websites are Facebook pages and the like; read extra to skip them.
+    cursor = get_prospects_collection().find(query).sort("fit_score", -1).limit(request.limit * 3)
+    candidates = [p for p in await cursor.to_list(length=request.limit * 3)
+                  if site_key(p.get("website"))][:request.limit]
+
+    results: List[dict] = []
+    stopped: Optional[str] = None
+    for prospect in candidates:
+        if not await _claim_for_apollo(prospect["id"]):
+            continue  # another lookup took it since the list was read
+        try:
+            outcome = await _apollo_lookup(prospect)
+        except apollo_contacts.ApolloError as exc:
+            await _release_apollo_claim(prospect["id"])
+            stopped = exc.detail
+            break
+        contact = outcome["contact"] or {}
+        results.append({
+            "prospect_id": prospect["id"],
+            "business_name": prospect.get("business_name"),
+            "name": contact.get("name"),
+            "title": contact.get("title"),
+            "email": contact.get("email"),
+        })
+    return {
+        "checked": len(results),
+        "found_people": sum(1 for r in results if r["name"]),
+        "found_emails": sum(1 for r in results if r["email"]),
+        "results": results,
+        "stopped": stopped,
+    }
 
 
 @router.get("/prospects/{prospect_id}", response_model=dict)

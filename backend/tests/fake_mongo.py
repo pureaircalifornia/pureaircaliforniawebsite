@@ -105,6 +105,8 @@ class FakeCollection:
     def _apply(self, document: dict, update: dict, inserting: bool = False) -> None:
         for field, value in update.get("$set", {}).items():
             document[field] = copy.deepcopy(value)
+        for field in update.get("$unset", {}):
+            document.pop(field, None)
         for field, value in update.get("$inc", {}).items():
             document[field] = document.get(field, 0) + value
         if inserting:

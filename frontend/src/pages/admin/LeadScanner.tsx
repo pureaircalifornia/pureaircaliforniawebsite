@@ -14,6 +14,7 @@ import {
     type PlaceSearchResult, type ProspectStatusInfo,
 } from '@/utils/outreachApi';
 import { BUSINESS_CATEGORIES, dialable, scoreClass, statusInfo } from './outreach/constants';
+import BulkImportPanel from './outreach/BulkImportPanel';
 
 const RESULT_SIZES = [10, 20, 40, 60];
 
@@ -199,6 +200,8 @@ export default function LeadScanner() {
                     )}
                 </div>
             </form>
+
+            <BulkImportPanel category={category} location={location} query={customQuery} />
 
             {error && <div role="alert" className="bg-red-50 border border-red-200 rounded-lg p-4 text-red-700 text-sm">{error}</div>}
             {notice && (

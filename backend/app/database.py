@@ -118,6 +118,13 @@ async def create_indexes() -> None:
     await _database.prospects.create_index("outreach_status")
     await _database.prospects.create_index("place_id", unique=True, sparse=True)
     await _database.prospects.create_index("created_at")
+    await _database.prospects.create_index("import_id", sparse=True)
+
+    # Bulk lead imports (one record per Google Maps scrape)
+    await _database.lead_imports.create_index("id", unique=True)
+    await _database.lead_imports.create_index("created_at")
+    # Set only while an import runs, so one search cannot be started twice at once.
+    await _database.lead_imports.create_index("active_key", unique=True, sparse=True)
     
     # Outreach collection indexes
     await _database.outreach.create_index("prospect_id")

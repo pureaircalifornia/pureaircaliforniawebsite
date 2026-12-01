@@ -102,9 +102,15 @@ class FakeCollection:
         self.documents.append(stored)
         return SimpleNamespace(inserted_id=stored["_id"])
 
+    async def insert_many(self, documents: List[dict], ordered: bool = True):
+        ids = [(await self.insert_one(document)).inserted_id for document in documents]
+        return SimpleNamespace(inserted_ids=ids)
+
     def _apply(self, document: dict, update: dict, inserting: bool = False) -> None:
         for field, value in update.get("$set", {}).items():
             document[field] = copy.deepcopy(value)
+        for field in update.get("$unset", {}):
+            document.pop(field, None)
         for field, value in update.get("$inc", {}).items():
             document[field] = document.get(field, 0) + value
         if inserting:

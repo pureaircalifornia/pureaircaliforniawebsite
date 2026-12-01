@@ -156,7 +156,49 @@ export interface OutreachStats {
     readiness: {
         email_provider: boolean; open_tracking_webhook: boolean; automation_secret: boolean;
         google_places: boolean; owner_alerts: boolean;
+        bulk_import?: boolean; apollo?: boolean;
     };
+}
+
+export interface ImportConfig {
+    ready: boolean;
+    price_per_place_usd: number;
+    max_spend_usd: number;
+    min_places: number;
+    max_places: number;
+}
+
+export type ImportStatus = 'starting' | 'running' | 'importing' | 'done' | 'failed';
+
+export interface LeadImport {
+    id: string;
+    category: string;
+    location: string;
+    query?: string | null;
+    max_places: number;
+    estimate_usd: number;
+    spend_cap_usd: number;
+    status: ImportStatus;
+    /** 'overture' for a free business list; absent for a Google Maps scrape. */
+    source?: string;
+    release?: string;
+    part?: number;
+    parts?: number;
+    apify_status?: string | null;
+    counts: { found: number; created: number; duplicates: number; skipped: number };
+    partial: boolean;
+    error?: string | null;
+    created_at: string;
+    finished_at?: string | null;
+    enrichment?: { with_website: number; checked: number; with_email: number };
+}
+
+export interface ApolloTopResult {
+    checked: number;
+    found_people: number;
+    found_emails: number;
+    results: Array<{ prospect_id: string; business_name: string; name?: string | null; title?: string | null; email?: string | null }>;
+    stopped?: string | null;
 }
 
 export interface ProspectInput {
@@ -294,6 +336,50 @@ export async function getOutreachHistory(prospectId?: string): Promise<OutreachR
 
 export async function getOutreachStats(): Promise<OutreachStats> {
     return json(await authFetch(`${API_BASE_URL}/lead-scanner/outreach/stats`));
+}
+
+// ── Bulk import (Google Maps via Apify) and Apollo ───────────────────
+
+export async function getImportConfig(): Promise<ImportConfig> {
+    return json(await authFetch(`${API_BASE_URL}/lead-scanner/imports/config`));
+}
+
+export async function listImports(): Promise<LeadImport[]> {
+    return json(await authFetch(`${API_BASE_URL}/lead-scanner/imports`));
+}
+
+/** A business list file written by extract_overture_places.py, as uploaded. */
+export interface OpenPlacesFile {
+    format: 'pac-open-places/1';
+    source: 'overture';
+    release: string;
+    region: string;
+    category: string;
+    part: number;
+    parts: number;
+    places: Array<Record<string, unknown>>;
+}
+
+export async function uploadOpenPlaces(file: OpenPlacesFile): Promise<LeadImport> {
+    return json(await post('/lead-scanner/imports/open-data', file));
+}
+
+export async function startImport(data: {
+    category: string; location: string; query?: string; max_places: number;
+}): Promise<LeadImport> {
+    return json(await post('/lead-scanner/imports', data));
+}
+
+export async function refreshImport(importId: string): Promise<LeadImport> {
+    return json(await post(`/lead-scanner/imports/${encodeURIComponent(importId)}/refresh`));
+}
+
+export async function resumeImportEnrichment(importId: string): Promise<LeadImport & { queued: number }> {
+    return json(await post(`/lead-scanner/imports/${encodeURIComponent(importId)}/enrich`));
+}
+
+export async function apolloLookupTop(data: { limit: number; category?: string }): Promise<ApolloTopResult> {
+    return json(await post('/lead-scanner/apollo/top', data));
 }
 
 // ── Public (no login): booking page and unsubscribe ──────────────────

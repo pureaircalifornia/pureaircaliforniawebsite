@@ -73,7 +73,12 @@ class Settings(BaseSettings):
     # Admin Secret (backward compat)
     ADMIN_SECRET: Optional[str] = None
 
-    # Cold outreach (lead scanner)
+    # Cold outreach (lead scanner). Sent through Instantly only: Resend and
+    # SendGrid carry customer mail, and Resend bans cold email.
+    INSTANTLY_API_KEY: Optional[str] = None
+    # A random string of at least 24 characters. Instantly repeats it with
+    # every event it reports, which proves the event came from Instantly.
+    INSTANTLY_WEBHOOK_SECRET: Optional[str] = None
     OUTREACH_FROM_EMAIL: str = "lou@pureaircalifornia.com"
     OUTREACH_FROM_NAME: str = "Lou at Pure Air California"
     OUTREACH_REPLY_TO: str = "lou@pureaircalifornia.com"
@@ -81,8 +86,8 @@ class Settings(BaseSettings):
     OUTREACH_PHONE: str = "(213) 792-4145"
     # CAN-SPAM requires a valid physical postal address in every commercial email.
     OUTREACH_POSTAL_ADDRESS: str = "PO Box 3842, Valley Village, CA 91617"
-    # Hard ceiling on outreach emails per rolling 24 hours (manual + automated).
-    OUTREACH_DAILY_LIMIT: int = 40
+    # Hard ceiling on outreach emails per day, first emails and follow-ups together.
+    OUTREACH_DAILY_LIMIT: int = 120
     # Automated follow-ups only go out Monday-Friday inside this local window.
     OUTREACH_TIMEZONE: str = "America/Los_Angeles"
     OUTREACH_WINDOW_START_HOUR: int = 8

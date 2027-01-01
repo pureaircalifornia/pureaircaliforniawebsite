@@ -34,6 +34,10 @@ services:
       - key: OWNER_NOTIFY_EMAIL
         sync: false
       - key: OUTREACH_DAILY_LIMIT
-        value: "40"
+        value: "120"
+      - key: INSTANTLY_API_KEY
+        sync: false
+      - key: INSTANTLY_WEBHOOK_SECRET
+        sync: false
 
 

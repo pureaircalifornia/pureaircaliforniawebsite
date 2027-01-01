@@ -25,6 +25,7 @@ from .routers import (
     lead_scanner_router,
     lead_imports_router,
     outreach_router,
+    outreach_automation_router,
     outreach_public_router,
     settings_router,
     reviews_router,
@@ -112,6 +113,7 @@ def create_app() -> FastAPI:
     app.include_router(lead_scanner_router, prefix="/api")
     app.include_router(lead_imports_router, prefix="/api")
     app.include_router(outreach_router, prefix="/api")
+    app.include_router(outreach_automation_router, prefix="/api")
     app.include_router(outreach_public_router, prefix="/api")
     app.include_router(settings_router, prefix="/api")
     app.include_router(webhooks_router, prefix="/api")

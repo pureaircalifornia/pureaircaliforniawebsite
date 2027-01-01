@@ -28,7 +28,9 @@ from ..database import (
 from ..models.prospect import OutreachStatus
 from ..services.lead_notifications import send_lead_notifications
 from ..services.outreach_composer import extract_city
-from ..services.outreach_sequence import mark_engaged, stop_sequence, suppress
+from ..services.outreach_sequence import (
+    clean_up_sender_quietly, mark_engaged, stop_sequence, suppress,
+)
 from ..services.prospect_quality import clean_business_name, normalize_phone
 
 logger = logging.getLogger(__name__)
@@ -219,6 +221,7 @@ async def request_inspection(booking: BookingRequest, request: Request,
                       "booking_contact": {"name": booking.name, "phone": booking.phone}}},
         )
 
+    background_tasks.add_task(clean_up_sender_quietly)
     # Alert the owner (and send the prospect's known address a receipt) after responding.
     background_tasks.add_task(send_lead_notifications, lead)
     return {"accepted": True}
@@ -227,7 +230,7 @@ async def request_inspection(booking: BookingRequest, request: Request,
 # ── Unsubscribe ───────────────────────────────────────────────────────
 
 @router.post("/unsubscribe/{token}", response_model=dict)
-async def unsubscribe(token: str, request: Request):
+async def unsubscribe(token: str, request: Request, background_tasks: BackgroundTasks):
     """
     One-click unsubscribe (RFC 8058). Mail providers POST here straight from
     the List-Unsubscribe header, and the unsubscribe page posts here too.
@@ -250,4 +253,13 @@ async def unsubscribe(token: str, request: Request):
             {"$set": {"unsubscribed_at": datetime.utcnow().isoformat()}},
         )
         logger.info("Prospect %s unsubscribed", prospect["id"])
+        background_tasks.add_task(clean_up_sender_quietly)
+    elif TOKEN_RE.match(token):
+        # Deleted here since, but the "no" must hold if they are imported again.
+        written_to = await get_outreach_collection().find(
+            {"public_token": token}, {"_id": 0, "to_email": 1}).to_list(length=200)
+        for address in {record.get("to_email") for record in written_to}:
+            await suppress(address, "unsubscribed")
+        if written_to:
+            background_tasks.add_task(clean_up_sender_quietly)
     return {"unsubscribed": True}

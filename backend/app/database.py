@@ -135,6 +135,18 @@ async def create_indexes() -> None:
     await _database.prospects.create_index("public_token", unique=True, sparse=True)
     await _database.prospects.create_index([("sequence_status", 1), ("next_touch_at", 1)])
 
+    # Used by the daily run to pick the next businesses, and to avoid writing
+    # to one address twice when it is listed for several locations
+    await _database.prospects.create_index(
+        [("business_category", 1), ("outreach_status", 1), ("fit_score", -1)])
+    await _database.prospects.create_index("contact_email", sparse=True)
+    await _database.prospects.create_index("outreach_start_day", sparse=True)
+    await _database.prospects.create_index("email_domain", sparse=True)
+    await _database.prospects.create_index("outreach_email", sparse=True)
+    await _database.outreach.create_index("to_email")
+    await _database.outreach.create_index("public_token", sparse=True)
+    await _database.prospects.create_index("call_candidate", sparse=True)
+
     # Addresses that must never be emailed again (unsubscribes, bounces, complaints)
     await _database.outreach_suppressions.create_index("email", unique=True)
     
@@ -202,6 +214,16 @@ def get_outreach_collection():
 
 def get_suppressions_collection():
     return get_database().outreach_suppressions
+
+
+def get_outreach_state_collection():
+    return get_database().outreach_state
+
+
+def get_outreach_removals_collection():
+    """Contacts that still have to be taken out of Instantly."""
+    return get_database().outreach_removals
+
 
 def get_settings_collection():
     return get_database().settings

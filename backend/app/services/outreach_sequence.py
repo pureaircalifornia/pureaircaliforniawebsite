@@ -1,43 +1,45 @@
 """
 Outreach sequence engine.
 
-One place decides whether an email may go out (`check_sendable`), sends it and
-records it (`deliver_touch`), and works through due follow-ups
-(`run_due_touches`). Manual sends and the automated runner share the same gate,
-so neither can email a suppressed, bounced or unverified address.
+One place decides whether a business may be emailed (`check_start`), hands its
+four emails to Instantly (`start_sequence`), records each one as it goes out
+(`mark_step_sent`) and takes the business out again when it answers, books,
+bounces or opts out (`stop_sequence`).
+
+Nothing here sends mail itself, and there is no fallback to Resend or
+SendGrid: those carry customer mail, and cold email would get them shut off.
 """
-import asyncio
 import logging
-import random
+import time
 import uuid
-from datetime import datetime, timedelta
-from typing import List, Optional, Tuple
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
+from typing import Dict, Optional
 
 from ..config import get_settings
 from ..database import (
-    get_outreach_collection, get_prospects_collection, get_suppressions_collection,
+    get_outreach_collection, get_outreach_removals_collection, get_prospects_collection,
+    get_suppressions_collection,
 )
 from ..models.prospect import (
     ENGAGEMENT_RANK, SEQUENCE_STOP_STATUSES, SUPPRESSED_STATUSES,
     OutreachStatus, SequenceStatus,
 )
-from .email_outreach import send_email
-from .outreach_composer import STEP_GAP_DAYS, TOTAL_STEPS, compose_step
+from . import instantly
+from .email_outreach import footer_text
+from .outreach_composer import STEP_GAP_DAYS, TOTAL_STEPS, compose_sequence
+from .outreach_state import (
+    daily_allowance, get_state, local_day, release_slot, reserve_slot, sending_blocker,
+)
 from .prospect_quality import SENDABLE_GRADES, grade_email
+from .subject_testing import choose_opening, opening_results
 
 logger = logging.getLogger(__name__)
 
-# Automated sends per runner invocation. The scheduler calls the runner every
-# 15-30 minutes, so a small batch spreads the day's mail out instead of
-# sending it in one burst, which is what a spam filter looks for.
-BATCH_PER_RUN = 8
-MAX_SEND_FAILURES = 3
-# How long a runner holds a prospect it has picked up. If the process dies
-# mid-send the prospect becomes due again after this, instead of being lost.
-CLAIM_MINUTES = 30
-# A second manual send of the same step inside this window is a double click.
-DUPLICATE_SEND_MINUTES = 10
+# A start that got no clear answer from Instantly is looked up after this long.
+UNCERTAIN_START_MINUTES = 15
+CLEANUP_BATCH = 50
+CLEANUP_SECONDS = 30
+LIMIT_REACHED = "Today's limit"
 
 # A booking or a won job is the outcome that matters; a later bounce or
 # unsubscribe still suppresses the address but does not erase it.
@@ -47,11 +49,6 @@ _WON_STATUSES = frozenset({OutreachStatus.meeting_scheduled.value,
 
 def utcnow() -> datetime:
     return datetime.utcnow()
-
-
-def has_email_provider() -> bool:
-    settings = get_settings()
-    return bool(settings.RESEND_API_KEY or settings.SENDGRID_API_KEY)
 
 
 # ── Scheduling (pure) ─────────────────────────────────────────────────
@@ -68,12 +65,6 @@ def next_touch_at(step_just_sent: int, sent_at: datetime) -> Optional[datetime]:
     return due
 
 
-def in_send_window(now_utc: datetime, timezone: str, start_hour: int, end_hour: int) -> bool:
-    """True on a weekday between start_hour and end_hour, local time."""
-    local = now_utc.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZoneInfo(timezone))
-    return local.weekday() < 5 and start_hour <= local.hour < end_hour
-
-
 # ── Suppression ───────────────────────────────────────────────────────
 
 async def is_suppressed(email: str) -> bool:
@@ -88,23 +79,61 @@ async def suppress(email: Optional[str], reason: str) -> None:
     await get_suppressions_collection().update_one(
         {"email": email.strip().lower()},
         {"$setOnInsert": {"email": email.strip().lower(), "reason": reason,
-                          "created_at": utcnow().isoformat()}},
+                          "created_at": utcnow().isoformat(), "sender_synced": False}},
         upsert=True,
     )
 
 
+async def release_from_sender(prospect: dict) -> None:
+    """
+    Make sure Instantly sends this business nothing more. The removal is
+    written down first and carried out by `clean_up_sender`, so a business
+    that opted out is still removed if Instantly is down at that moment.
+    """
+    if not prospect.get("outreach_started_at") or prospect.get("sender_released_at"):
+        return
+    now = utcnow().isoformat()
+    await get_outreach_collection().update_many(
+        {"prospect_id": prospect["id"], "status": "scheduled"}, {"$set": {"status": "cancelled"}})
+    await get_outreach_removals_collection().insert_one({
+        "id": str(uuid.uuid4()),
+        "prospect_id": prospect["id"],
+        "lead_id": prospect.get("instantly_lead_id"),
+        "email": prospect.get("outreach_email"),
+        "campaign_id": prospect.get("instantly_campaign_id"),
+        "created_at": now,
+        "attempts": 0,
+        "busy_until": "",
+    })
+    await get_prospects_collection().update_one(
+        {"id": prospect["id"]}, {"$set": {"sender_released_at": now}})
+
+
 async def stop_sequence(prospect_id: str, status: Optional[OutreachStatus] = None,
-                        sequence_status: SequenceStatus = SequenceStatus.stopped) -> None:
-    """End automated follow-ups, optionally recording why."""
+                        sequence_status: SequenceStatus = SequenceStatus.stopped,
+                        *, release: bool = True) -> None:
+    """
+    End automated follow-ups, optionally recording why. Pass release=False only
+    when Instantly itself reported the reason and has already stopped.
+    """
     prospects = get_prospects_collection()
+    current = await prospects.find_one({"id": prospect_id})
+    if not current:
+        return
+    if release:
+        # First, so that a restart halfway can only stop too much, not too little.
+        await release_from_sender(current)
     update = {"sequence_status": sequence_status.value, "next_touch_at": None,
               "updated_at": utcnow().isoformat()}
     if status:
-        current = await prospects.find_one({"id": prospect_id}, {"_id": 0, "outreach_status": 1})
-        already_won = bool(current) and current.get("outreach_status") in _WON_STATUSES
+        already_won = current.get("outreach_status") in _WON_STATUSES
         if not already_won or status.value in _WON_STATUSES:
             update["outreach_status"] = status.value
     await prospects.update_one({"id": prospect_id}, {"$set": update})
+    if not release:
+        await get_outreach_collection().update_many(
+            {"prospect_id": prospect_id, "status": "scheduled"},
+            {"$set": {"status": "cancelled"}})
 
 
 async def mark_engaged(prospect: dict, status: OutreachStatus, timestamp_field: str) -> None:
@@ -143,7 +172,7 @@ async def ensure_public_token(prospect: dict) -> dict:
 async def emails_sent_last_24h() -> int:
     since = (utcnow() - timedelta(hours=24)).isoformat()
     return await get_outreach_collection().count_documents({
-        "sent_at": {"$gte": since}, "status": {"$ne": "failed"}, "dry_run": {"$ne": True},
+        "sent_at": {"$gte": since}, "status": "sent", "dry_run": {"$ne": True},
     })
 
 
@@ -171,257 +200,414 @@ def email_grade_for(prospect: dict, to_email: str) -> str:
     return grade_email(address, None, "" if _is_confirmed(prospect, address) else source)
 
 
-def _is_unverified_legacy(prospect: dict, to_email: str) -> bool:
+def is_of_unknown_origin(prospect: dict, to_email: str) -> bool:
     """
-    True for a contact stored by the previous scanner and not checked since.
-    That version saved a guessed address as the contact when it found nothing,
-    and kept no record of which addresses were guesses.
+    True for a stored contact that nobody confirmed and that we cannot trace to
+    a website, a business listing or Apollo. The previous scanner saved guessed
+    addresses this way and kept no record of which ones were guesses.
     """
     address = to_email.strip().lower()
-    if _is_confirmed(prospect, address) or prospect.get("enriched_at"):
+    if _is_confirmed(prospect, address) or (
+            (prospect.get("contact_email") or "").lower() != address):
         return False
-    found = prospect.get("found_emails") or []
-    return any(isinstance(entry, str) for entry in found) and (
-        (prospect.get("contact_email") or "").lower() == address)
+    return not any(
+        isinstance(entry, dict) and (entry.get("email") or "").lower() == address
+        for entry in prospect.get("found_emails") or [])
 
 
 async def check_sendable(prospect: dict, to_email: str) -> Optional[str]:
-    """Return a human-readable reason this email must not be sent, or None."""
+    """Return a human-readable reason this address must not be emailed, or None."""
     if prospect.get("outreach_status") in SUPPRESSED_STATUSES:
         return "This prospect opted out, bounced or said no. They will not be emailed again."
     if await is_suppressed(to_email):
         return "This address is on the do-not-contact list."
-    if _is_unverified_legacy(prospect, to_email):
-        return ("This contact was saved by the old scanner, which sometimes stored a "
-                "guessed address. Use \"Look up contacts again\" or re-save the email to "
+    if is_of_unknown_origin(prospect, to_email):
+        return ("There is no record of where this address came from, and the old scanner "
+                "sometimes stored a guessed address. Use \"Look up contacts again\" or re-save the email to "
                 "confirm it before sending.")
     grade = email_grade_for(prospect, to_email)
     if grade not in SENDABLE_GRADES:
         return ("This address is a guess or is not a real mailbox. Sending to it risks a "
                 "bounce. Confirm the address on their website or by phone first.")
-    limit = get_settings().OUTREACH_DAILY_LIMIT
-    if await emails_sent_last_24h() >= limit:
-        return f"Daily limit of {limit} outreach emails reached. Try again tomorrow."
     return None
 
 
-async def recently_sent(prospect_id: str, step: int) -> bool:
-    """True when this step went to this prospect in the last few minutes."""
-    since = (utcnow() - timedelta(minutes=DUPLICATE_SEND_MINUTES)).isoformat()
-    return await get_outreach_collection().count_documents({
-        "prospect_id": prospect_id, "step": step, "status": "sent",
-        "dry_run": {"$ne": True}, "sent_at": {"$gte": since},
-    }) > 0
-
-
-async def deliver_touch(
-    prospect: dict,
-    *,
-    to_email: str,
-    subject: str,
-    body: str,
-    step: int,
-    template_id: Optional[str] = None,
-    variant: Optional[int] = None,
-    attachments: Optional[List[dict]] = None,
-    automated: bool = False,
-    sent_by: Optional[str] = None,
-    continue_sequence: bool = True,
-) -> Tuple[dict, dict]:
+async def _already_contacted_elsewhere(prospect: dict, to_email: str) -> bool:
     """
-    Send one email and record it. Returns (send_result, outreach_record).
-
-    The caller must have passed `check_sendable` first.
+    One manager often runs several listed buildings; write to them once. The
+    email history also covers deleted businesses and the previous system.
     """
-    prospect = await ensure_public_token(prospect)
-    now = utcnow()
-    result = await send_email(
-        to_email=to_email,
-        to_name=prospect.get("contact_name") or "",
-        subject=subject,
-        body=body,
-        unsubscribe_token=prospect.get("public_token"),
-        attachments=attachments,
-        prospect_id=prospect.get("id"),
-        template_id=template_id,
-    )
-    record = {
-        "id": str(uuid.uuid4()),
-        "prospect_id": prospect["id"],
-        "to_email": to_email,
-        "to_name": prospect.get("contact_name"),
-        "subject": subject,
-        "body": body,
-        "sent_at": now.isoformat(),
-        "status": "sent" if result["success"] else "failed",
-        "dry_run": bool(result.get("dry_run")),
-        "provider_id": result.get("provider_id"),
-        "step": step,
-        "template_id": template_id,
-        "variant": variant,
-        "business_category": prospect.get("business_category"),
-        "automated": automated,
-        "sent_by": sent_by,
-        "attachment_names": [a["filename"] for a in attachments or []],
-    }
-    await get_outreach_collection().insert_one(dict(record))
-
-    prospects = get_prospects_collection()
-    if not result["success"]:
-        failures = int(prospect.get("send_failures", 0)) + 1
-        update = {"send_failures": failures, "updated_at": now.isoformat()}
-        if automated:
-            # Try again tomorrow, and give up after repeated failures.
-            if failures >= MAX_SEND_FAILURES:
-                update.update(sequence_status=SequenceStatus.stopped.value, next_touch_at=None)
-            else:
-                update["next_touch_at"] = (now + timedelta(days=1)).isoformat()
-        await prospects.update_one({"id": prospect["id"]}, {"$set": update})
-        return result, record
-
-    if result.get("dry_run"):
-        # Nothing reached the prospect, so nothing about them has changed.
-        return result, record
-
-    current_step = int(prospect.get("sequence_step") or 0)
-    was_active = prospect.get("sequence_status") == SequenceStatus.active.value
-    update = {
-        "last_contacted_at": now.isoformat(),
-        "updated_at": now.isoformat(),
-        "send_failures": 0,
-        # Re-sending an earlier touch must not rewind the sequence.
-        "sequence_step": max(current_step, step + 1),
-        "contact_email": prospect.get("contact_email") or to_email,
-    }
-    # A first email moves the prospect to "sent"; later touches must not pull
-    # an "opened" or "clicked" prospect back down.
-    if ENGAGEMENT_RANK.get(prospect.get("outreach_status", "not_contacted"), 99) < 1:
-        update["outreach_status"] = OutreachStatus.email_sent.value
-
-    if step + 1 > current_step:
-        # This send moved the sequence forward, so the next touch is timed from
-        # now. An already-running sequence keeps running even for a one-off send;
-        # otherwise the old due date would fire the next email straight away.
-        following = next_touch_at(step, now)
-        if continue_sequence or was_active:
-            if following:
-                update.update(sequence_status=SequenceStatus.active.value,
-                              next_touch_at=following.isoformat())
-            else:
-                update.update(sequence_status=SequenceStatus.completed.value, next_touch_at=None)
-        else:
-            update.update(sequence_status=SequenceStatus.paused.value, next_touch_at=None)
-
-    await prospects.update_one({"id": prospect["id"]}, {"$set": update, "$inc": {"emails_sent": 1}})
-    return result, record
+    others = {"id": {"$ne": prospect["id"]}}
+    count = get_prospects_collection().count_documents
+    return bool(
+        await count({"outreach_email": to_email, **others})
+        or await count({"contact_email": to_email, "emails_sent": {"$gt": 0}, **others})
+        or await get_outreach_collection().count_documents({
+            "to_email": to_email, "status": "sent", "dry_run": {"$ne": True},
+            "prospect_id": {"$ne": prospect["id"]}}))
 
 
-# ── Automated runner ──────────────────────────────────────────────────
+async def started_today(now: datetime) -> int:
+    return await get_prospects_collection().count_documents({"outreach_start_day": local_day(now)})
 
-async def _claim(prospect: dict, now: datetime) -> bool:
+
+async def check_start(prospect: dict, to_email: Optional[str], state: dict,
+                      *, automatic: bool = False) -> Optional[str]:
+    """Return a human-readable reason this business must not be started, or None."""
+    blocked = sending_blocker(state)
+    if blocked:
+        return blocked
+    if not to_email:
+        return "No contact email yet."
+    if prospect.get("sequence_status") == SequenceStatus.active.value:
+        return "Already in the sequence."
+    if prospect.get("outreach_status") in SUPPRESSED_STATUSES:
+        return await check_sendable(prospect, to_email)
+    if prospect.get("outreach_status") in SEQUENCE_STOP_STATUSES:
+        return "Already replied or booked. Write to them from your own inbox."
+    if int(prospect.get("emails_sent") or 0) > 0:
+        return ("They already received the first email, and a sequence cannot be restarted "
+                "halfway. Write to them from your own inbox.")
+    if prospect.get("outreach_unconfirmed"):
+        return ("Instantly can no longer confirm whether they were already emailed. Write to "
+                "them from your own inbox.")
+    to_email = to_email.strip().lower()
+    blocked = await check_sendable(prospect, to_email)
+    if blocked:
+        return blocked
+    if await _already_contacted_elsewhere(prospect, to_email):
+        return "This address was already emailed for another listing."
+    # By business too: until the old lead is gone we cannot know whether the
+    # first email went out to their previous address.
+    if await get_outreach_removals_collection().count_documents(
+            {"$or": [{"email": to_email}, {"prospect_id": prospect["id"]}]}):
+        return "They are still being taken out of an earlier sequence. Try again in an hour."
+    allowed, why = daily_allowance(state, automatic=automatic)
+    if await started_today(utcnow()) >= allowed:
+        return _limit_message(allowed, why)
+    return None
+
+
+def _limit_message(allowed: int, why: str) -> str:
+    return f"{LIMIT_REACHED} of {allowed} new businesses is reached (set by {why})."
+
+
+# ── Starting ──────────────────────────────────────────────────────────
+
+async def _claim_start(prospect: dict, to_email: str, now: datetime) -> bool:
     """
-    Take ownership of a due prospect so that an overlapping run cannot send to
-    it as well. Succeeds only if nobody else has moved its due time since we
-    read it.
+    Only one caller can start a business, so a double click starts it once. The
+    conditions are checked again here, in the same step: somebody may have
+    replied, booked or opted out since the record was read.
     """
     result = await get_prospects_collection().update_one(
-        {"id": prospect["id"], "sequence_status": SequenceStatus.active.value,
-         "next_touch_at": prospect.get("next_touch_at")},
-        {"$set": {"next_touch_at": (now + timedelta(minutes=CLAIM_MINUTES)).isoformat()}},
-    )
-    return result.modified_count == 1
+        {"id": prospect["id"], "sequence_status": {"$ne": SequenceStatus.active.value},
+         "outreach_status": {"$nin": sorted(SEQUENCE_STOP_STATUSES)},
+         "emails_sent": {"$in": [0, None]}},
+        {"$set": {
+            "sequence_status": SequenceStatus.active.value, "sequence_step": 0,
+            "outreach_started_at": now.isoformat(), "outreach_start_day": local_day(now),
+            "outreach_email": to_email, "next_touch_at": now.isoformat(),
+            "instantly_lead_id": None, "sender_released_at": None,
+            "contact_email": prospect.get("contact_email") or to_email,
+            "updated_at": now.isoformat(),
+        }})
+    if result.modified_count != 1:
+        return False
+    # Emails cancelled by an earlier pause must not be mistaken for the new ones.
+    await get_outreach_collection().update_many(
+        {"prospect_id": prospect["id"], "status": "cancelled"}, {"$set": {"status": "replaced"}})
+    return True
 
 
-async def run_due_touches(now: Optional[datetime] = None, *, force_window: bool = False) -> dict:
-    """Send every follow-up that is due. Safe to call as often as you like."""
-    settings = get_settings()
-    now = now or utcnow()
-    summary = {"processed": 0, "sent": 0, "skipped": 0, "errors": 0, "stopped": 0}
+async def _undo_start(prospect: dict) -> None:
+    """Nothing reached Instantly, so put the business back as it was."""
+    await get_outreach_collection().update_many(
+        {"prospect_id": prospect["id"], "status": "scheduled"}, {"$set": {"status": "failed"}})
+    current = await get_prospects_collection().find_one({"id": prospect["id"]}) or prospect
+    await release_slot(current.get("outreach_start_day"))
+    await get_prospects_collection().update_one(
+        {"id": prospect["id"]},
+        {"$set": {"outreach_started_at": None, "outreach_start_day": None,
+                  "outreach_email": None, "updated_at": utcnow().isoformat()}})
+    await get_prospects_collection().update_one(
+        {"id": prospect["id"], "sequence_status": SequenceStatus.active.value},
+        {"$set": {"sequence_status": SequenceStatus.none.value, "next_touch_at": None}})
 
-    if not has_email_provider():
-        # A dry run must not walk prospects through a sequence nobody received.
-        return {**summary, "message": "No email provider is configured; nothing sent."}
 
-    if not force_window and not in_send_window(
-            now, settings.OUTREACH_TIMEZONE,
-            settings.OUTREACH_WINDOW_START_HOUR, settings.OUTREACH_WINDOW_END_HOUR):
-        return {**summary, "message": "Outside the weekday send window; nothing sent."}
+async def start_sequence(
+    prospect: dict,
+    *,
+    state: Optional[dict] = None,
+    to_email: Optional[str] = None,
+    first_email: Optional[dict] = None,
+    opening_stats: Optional[Dict[str, dict]] = None,
+    automatic: bool = False,
+    started_by: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Hand a business and its four emails to Instantly. Returns None on success,
+    or the reason it was not started. `first_email` ({subject, body}) replaces
+    our first email with one a person edited. Raises InstantlyError when
+    Instantly itself fails.
+    """
+    state = state or await get_state()
+    to_email = (to_email or prospect.get("contact_email") or "").strip().lower()
+    blocked = await check_start(prospect, to_email, state, automatic=automatic)
+    if blocked:
+        return blocked
 
-    remaining = settings.OUTREACH_DAILY_LIMIT - await emails_sent_last_24h()
-    if remaining <= 0:
-        return {**summary, "message": "Daily limit reached; nothing sent."}
+    prospect = await ensure_public_token(prospect)
+    if first_email is None:
+        variant = choose_opening(
+            prospect, opening_stats if opening_stats is not None else await opening_results())
+        prospect = {**prospect, "opening_variant": variant}
+    emails = compose_sequence(prospect)
+    if first_email:
+        edited = (first_email["subject"] != emails[0]["subject"])
+        # A subject a person rewrote must not count for or against our version.
+        emails[0] = {**emails[0], "subject": first_email["subject"], "body": first_email["body"],
+                     "template_id": None if edited else emails[0]["template_id"]}
 
+    now = utcnow()
+    allowed, why = daily_allowance(state, automatic=automatic)
+    if not await reserve_slot(local_day(now), allowed):
+        return _limit_message(allowed, why)
+    if not await _claim_start(prospect, to_email, now):
+        await release_slot(local_day(now))
+        return "They are already in the sequence, or have just answered or opted out."
+    if "opening_variant" in prospect:
+        await get_prospects_collection().update_one(
+            {"id": prospect["id"]}, {"$set": {"opening_variant": prospect["opening_variant"]}})
+    for email in emails:
+        await get_outreach_collection().insert_one({
+            "id": str(uuid.uuid4()),
+            "prospect_id": prospect["id"],
+            # Lets the unsubscribe link work even if the business is deleted.
+            "public_token": prospect["public_token"],
+            "to_email": to_email,
+            "to_name": prospect.get("contact_name"),
+            "subject": email["subject"],
+            "body": email["body"],
+            "created_at": now.isoformat(),
+            "sent_at": None,
+            "status": "scheduled",
+            "dry_run": False,
+            "provider": "instantly",
+            "step": email["step"],
+            "template_id": email["template_id"],
+            "variant": email["variant"],
+            "business_category": prospect.get("business_category"),
+            "automated": automatic,
+            "sent_by": started_by,
+        })
+
+    await get_prospects_collection().update_one(
+        {"id": prospect["id"]}, {"$set": {"instantly_campaign_id": state["campaign_id"]}})
+    try:
+        lead_id = await instantly.add_lead(
+            state["campaign_id"], prospect, to_email,
+            instantly.email_variables(emails, footer_text(prospect["public_token"])))
+    except instantly.InstantlyError as exc:
+        # Without a clear answer the contact may be in Instantly already, so it
+        # stays claimed until settle_uncertain_starts looks it up.
+        if not exc.uncertain:
+            await _undo_start(prospect)
+        raise
+    if not lead_id:
+        await _undo_start(prospect)
+        return "Instantly already has this address, so it was not added again."
+    await get_prospects_collection().update_one(
+        {"id": prospect["id"]}, {"$set": {"instantly_lead_id": lead_id}})
+    latest = await get_prospects_collection().find_one({"id": prospect["id"]})
+    if not latest or latest.get("sequence_status") != SequenceStatus.active.value:
+        # They booked, opted out or were deleted while Instantly was answering.
+        await clean_up_sender_quietly()
+        return "They were stopped while being started, so no email goes out."
+    logger.info("Outreach started for prospect %s (automatic=%s)", prospect["id"], automatic)
+    return None
+
+
+async def settle_uncertain_starts(now: datetime) -> int:
+    """Find out what happened to starts that never got an answer. Returns how many."""
     prospects = get_prospects_collection()
-    cursor = prospects.find({
-        "sequence_status": SequenceStatus.active.value,
-        "next_touch_at": {"$lte": now.isoformat()},
-    }).sort("next_touch_at", 1).limit(min(BATCH_PER_RUN, remaining))
-    due = await cursor.to_list(length=BATCH_PER_RUN)
-
-    for index, prospect in enumerate(due):
-        if not await _claim(prospect, now):
-            summary["skipped"] += 1
+    cutoff = (now - timedelta(minutes=UNCERTAIN_START_MINUTES)).isoformat()
+    stuck = await prospects.find({
+        "sequence_status": SequenceStatus.active.value, "instantly_lead_id": None,
+    }).limit(CLEANUP_BATCH).to_list(length=CLEANUP_BATCH)
+    settled = 0
+    for prospect in stuck:
+        started = prospect.get("outreach_started_at")
+        if started and started > cutoff:
             continue
-        summary["processed"] += 1
-        step = int(prospect.get("sequence_step") or 0)
-        to_email = prospect.get("contact_email")
-
-        if prospect.get("outreach_status") in SEQUENCE_STOP_STATUSES:
-            await stop_sequence(prospect["id"])
-            summary["stopped"] += 1
-            continue
-        if step >= TOTAL_STEPS:
-            await stop_sequence(prospect["id"], sequence_status=SequenceStatus.completed)
-            summary["stopped"] += 1
-            continue
-        if not to_email:
-            await stop_sequence(prospect["id"])
-            summary["stopped"] += 1
-            continue
-
-        blocked = await check_sendable(prospect, to_email)
-        if blocked:
-            if "Daily limit" in blocked:
-                # Release the claim so the next run picks this prospect up.
-                await prospects.update_one(
-                    {"id": prospect["id"]},
-                    {"$set": {"next_touch_at": prospect.get("next_touch_at")}})
-                summary["skipped"] += 1
-                break
-            logger.info("Sequence stopped for %s: %s", prospect["id"], blocked)
-            await stop_sequence(prospect["id"])
-            summary["stopped"] += 1
-            continue
-
-        try:
-            prospect = await ensure_public_token(prospect)
-            composed = compose_step(prospect, step)
-            result, _ = await deliver_touch(
-                prospect, to_email=to_email, subject=composed["subject"],
-                body=composed["body"], step=step, template_id=composed["template_id"],
-                variant=composed["variant"], automated=True,
-            )
-        except Exception:
-            # Push the prospect out a day and count the failure; otherwise a
-            # record that always raises would be retried on every run and
-            # crowd everyone else out of the batch.
-            logger.exception("Automated touch failed for prospect %s", prospect.get("id"))
-            failures = int(prospect.get("send_failures", 0)) + 1
-            update = {"send_failures": failures,
-                      "next_touch_at": (now + timedelta(days=1)).isoformat()}
-            if failures >= MAX_SEND_FAILURES:
-                update.update(sequence_status=SequenceStatus.stopped.value, next_touch_at=None)
-            await prospects.update_one({"id": prospect["id"]}, {"$set": update})
-            summary["errors"] += 1
-            continue
-
-        if result["success"]:
-            summary["sent"] += 1
+        lead = None
+        if started and prospect.get("instantly_campaign_id"):
+            try:
+                lead = await instantly.find_lead(
+                    prospect["instantly_campaign_id"], prospect["outreach_email"])
+            except instantly.InstantlyError as exc:
+                if exc.account_problem or exc.uncertain:
+                    raise
+                logger.warning("Instantly could not look up prospect %s (HTTP %s)",
+                               prospect["id"], exc.status)
+                continue      # one odd address must not hold up the others
+        if lead:
+            await prospects.update_one(
+                {"id": prospect["id"]}, {"$set": {"instantly_lead_id": lead["id"]}})
         else:
-            summary["errors"] += 1
-        if index < len(due) - 1:
-            # A human does not send eight emails in the same second.
-            await asyncio.sleep(random.uniform(1.0, 3.0))
+            await _undo_start(prospect)
+        settled += 1
+    return settled
 
-    summary["message"] = f"Sent {summary['sent']} follow-up(s)."
-    return summary
+
+# ── Progress reported by Instantly ────────────────────────────────────
+
+async def mark_step_sent(prospect: dict, step: int, sent_at: Optional[datetime] = None) -> bool:
+    """Record that one email went out. Safe to call twice; returns True the first time."""
+    if not 0 <= step < TOTAL_STEPS:
+        return False
+    now = sent_at or utcnow()
+    # "cancelled" is included: an email can leave in the same minute as the stop.
+    result = await get_outreach_collection().update_one(
+        {"prospect_id": prospect["id"], "step": step,
+         "status": {"$in": ["scheduled", "cancelled"]}},
+        {"$set": {"status": "sent", "sent_at": now.isoformat()}})
+    if result.modified_count != 1:
+        return False
+
+    # Each change carries its own condition, so a reply recorded at this very
+    # moment is never overwritten.
+    prospects = get_prospects_collection()
+    latest = await prospects.find_one({"id": prospect["id"]}) or prospect
+    await prospects.update_one({"id": prospect["id"]}, {
+        "$set": {"last_contacted_at": now.isoformat(), "updated_at": utcnow().isoformat(),
+                 "sequence_step": max(int(latest.get("sequence_step") or 0), step + 1)},
+        "$inc": {"emails_sent": 1}})
+    await prospects.update_one(
+        {"id": prospect["id"],
+         "outreach_status": {"$in": [OutreachStatus.not_contacted.value, None]}},
+        {"$set": {"outreach_status": OutreachStatus.email_sent.value}})
+    following = next_touch_at(step, now)
+    progress = {"next_touch_at": following.isoformat()} if following else {
+        "next_touch_at": None, "sequence_status": SequenceStatus.completed.value}
+    await prospects.update_one(
+        {"id": prospect["id"], "sequence_status": SequenceStatus.active.value},
+        {"$set": progress})
+    return True
+
+
+def parse_time(value: object) -> Optional[datetime]:
+    """An Instantly timestamp as naive UTC, like the rest of our records."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
+
+
+async def record_contact(prospect: dict, lead: dict) -> None:
+    """Instantly has written to this lead, so the first email did go out."""
+    contacted = parse_time(lead.get("timestamp_last_contact"))
+    if contacted:
+        await mark_step_sent(prospect, 0, contacted)
+
+
+# ── Keeping Instantly in step with us ─────────────────────────────────
+
+async def _remove_lead(removal: dict, recent: str) -> bool:
+    """Take one business out of Instantly. False while it may still be on its way in."""
+    lead = None
+    if removal.get("campaign_id") and removal.get("email"):
+        lead = await instantly.find_lead(removal["campaign_id"], removal["email"])
+    prospects = get_prospects_collection()
+    prospect = await prospects.find_one({"id": removal.get("prospect_id")})
+    if lead:
+        if prospect:
+            # Look before deleting: if the "email sent" notice got lost, this is
+            # the last chance to learn that they were written to.
+            await record_contact(prospect, lead)
+        elif parse_time(lead.get("timestamp_last_contact")):
+            # The business was deleted here. Keep the history, so that it is not
+            # written to again when it is imported a second time.
+            await get_outreach_collection().update_many(
+                {"prospect_id": removal.get("prospect_id"), "step": 0,
+                 "to_email": removal["email"], "status": "cancelled"},
+                {"$set": {"status": "sent",
+                          "sent_at": parse_time(lead["timestamp_last_contact"]).isoformat()}})
+        await instantly.delete_lead(lead["id"])
+        return True
+    if removal.get("lead_id"):
+        # It was there and no longer is, so nobody can say what was sent.
+        await instantly.delete_lead(removal["lead_id"])
+        if prospect and not prospect.get("emails_sent"):
+            await prospects.update_one(
+                {"id": prospect["id"]}, {"$set": {"outreach_unconfirmed": True}})
+        return True
+    return removal["created_at"] <= recent
+
+
+async def clean_up_sender() -> dict:
+    """
+    Take stopped businesses out of Instantly and copy our do-not-contact list
+    to it. Anything that fails is kept and tried again on the next run.
+    """
+    done = {"removed": 0, "blocked": 0, "waiting": 0}
+    if not get_settings().INSTANTLY_API_KEY:
+        return done
+    give_up_at = time.monotonic() + CLEANUP_SECONDS
+
+    removals = get_outreach_removals_collection()
+    pending = await removals.find({}).sort("attempts", 1).limit(CLEANUP_BATCH).to_list(
+        length=CLEANUP_BATCH)
+    recent = (utcnow() - timedelta(minutes=UNCERTAIN_START_MINUTES)).isoformat()
+    for removal in pending:
+        if time.monotonic() > give_up_at:
+            return done
+        # Two clean-ups can overlap; only one may work on a removal.
+        claimed = await removals.update_one(
+            {"id": removal["id"], "busy_until": {"$lte": utcnow().isoformat()}},
+            {"$set": {"busy_until": (utcnow() + timedelta(minutes=3)).isoformat()}})
+        if claimed.modified_count != 1:
+            continue
+        try:
+            if not await _remove_lead(removal, recent):
+                done["waiting"] += 1
+                await removals.update_one({"id": removal["id"]}, {"$set": {"busy_until": ""}})
+                continue
+            await removals.delete_one({"id": removal["id"]})
+            done["removed"] += 1
+        except instantly.InstantlyError as exc:
+            done["waiting"] += 1
+            await removals.update_one(
+                {"id": removal["id"]}, {"$set": {"busy_until": ""}, "$inc": {"attempts": 1}})
+            if exc.account_problem:
+                return done
+
+    suppressions = get_suppressions_collection()
+    unsynced = await suppressions.find({"sender_synced": {"$ne": True}}).limit(
+        CLEANUP_BATCH).to_list(length=CLEANUP_BATCH)
+    for entry in unsynced:
+        if time.monotonic() > give_up_at:
+            return done
+        try:
+            await instantly.block_address(entry["email"])
+            done["blocked"] += 1
+        except instantly.InstantlyError as exc:
+            if exc.account_problem:
+                done["waiting"] += 1
+                return done
+            # Already on the list, or an address Instantly cannot store. Our
+            # own list still stops it; do not ask again forever.
+            logger.info("Instantly did not take a block-list entry (HTTP %s)", exc.status)
+        await suppressions.update_one({"email": entry["email"]}, {"$set": {"sender_synced": True}})
+    return done
+
+
+async def clean_up_sender_quietly() -> None:
+    """For background tasks: the scheduler tries again if this fails."""
+    try:
+        await clean_up_sender()
+    except Exception:
+        logger.exception("Could not update Instantly right away; the next run will")

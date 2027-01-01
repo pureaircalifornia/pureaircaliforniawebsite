@@ -13,7 +13,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, s
 from pydantic import BaseModel, Field
 
 from ..core.dependencies import get_current_user, require_manager_or_above
-from ..database import get_prospects_collection
+from ..database import get_outreach_collection, get_prospects_collection
 from ..models.prospect import (
     BusinessCategory, OutreachStatus, PlaceSearchRequest, PlaceSearchResult,
     Prospect, ProspectBulkCreate, ProspectCreate, ProspectUpdate, SequenceStatus,
@@ -23,7 +23,9 @@ from ..services import apollo_contacts, open_places
 from ..services.email_finder import find_emails_for_business
 from ..services.lead_search import search_businesses as search_with_fallback
 from ..services.maps_import import site_key
-from ..services.outreach_sequence import suppress
+from ..services.outreach_sequence import (
+    clean_up_sender_quietly, release_from_sender, stop_sequence, suppress,
+)
 from ..services.prospect_quality import score_prospect
 
 logger = logging.getLogger(__name__)
@@ -423,6 +425,7 @@ async def get_prospect(
 async def update_prospect(
     prospect_id: str,
     updates: ProspectUpdate,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(get_current_user),
 ):
     """Update contact details, notes or pipeline status."""
@@ -447,10 +450,17 @@ async def update_prospect(
         update_data["email_quality"] = "named"
 
     new_status = update_data.get("outreach_status")
+    new_address = update_data.get("contact_email", existing.get("contact_email"))
+    address_changed = (existing.get("sequence_status") == SequenceStatus.active.value
+                       and new_address != existing.get("contact_email"))
     if new_status in SEQUENCE_STOP_STATUSES:
         # A reply, a booking or a "no" ends the automated follow-ups.
-        update_data["sequence_status"] = SequenceStatus.stopped.value
-        update_data["next_touch_at"] = None
+        await stop_sequence(prospect_id)
+        background_tasks.add_task(clean_up_sender_quietly)
+    elif address_changed:
+        # The follow-ups were on their way to the old address.
+        await stop_sequence(prospect_id, sequence_status=SequenceStatus.paused)
+        background_tasks.add_task(clean_up_sender_quietly)
     if new_status in SUPPRESSED_STATUSES:
         await suppress(update_data.get("contact_email") or existing.get("contact_email"),
                        f"marked {new_status}")
@@ -464,9 +474,18 @@ async def update_prospect(
 @router.delete("/prospects/{prospect_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_prospect(
     prospect_id: str,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(get_current_user),
 ):
     """Delete a prospect. Their address stays on the do-not-contact list if it was there."""
+    existing = await get_prospects_collection().find_one({"id": prospect_id})
+    if existing:
+        if existing.get("public_token"):
+            # Keeps the unsubscribe link in emails they already have working.
+            await get_outreach_collection().update_many(
+                {"prospect_id": prospect_id}, {"$set": {"public_token": existing["public_token"]}})
+        await release_from_sender(existing)
+        background_tasks.add_task(clean_up_sender_quietly)
     result = await get_prospects_collection().delete_one({"id": prospect_id})
     if result.deleted_count == 0:
         raise HTTPException(status_code=404, detail="Prospect not found")

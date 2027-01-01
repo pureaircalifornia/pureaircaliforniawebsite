@@ -35,10 +35,10 @@ function sequenceLabel(prospect: Prospect): string | null {
     switch (prospect.sequence_status) {
         case 'active':
             return step === 0
-                ? 'Queued: first email goes out in the next send window'
-                : `Touch ${step} of ${SEQUENCE_STEPS.length} sent · next ${formatDate(prospect.next_touch_at) || 'soon'}`;
+                ? 'Queued: first email goes out in the next sending window'
+                : `Email ${step} of ${SEQUENCE_STEPS.length} sent · next about ${formatDate(prospect.next_touch_at) || 'soon'}`;
         case 'completed': return 'Sequence finished, no reply';
-        case 'paused': return step > 0 ? `Paused after touch ${step}` : null;
+        case 'paused': return step > 0 ? `Stopped after email ${step}` : null;
         default: return null;
     }
 }

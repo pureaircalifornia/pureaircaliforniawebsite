@@ -11,6 +11,8 @@ import {
     deleteProspect, getOutreachStats, getProspects, startSequences, stopSequences,
     type OutreachStats, type Prospect,
 } from '@/utils/outreachApi';
+import AutomationPanel from './outreach/AutomationPanel';
+import CallListPanel from './outreach/CallListPanel';
 import { PIPELINE_FILTERS, type PipelineFilter } from './outreach/constants';
 import ProspectCard from './outreach/ProspectCard';
 import StatsStrip from './outreach/StatsStrip';
@@ -29,6 +31,7 @@ export default function Prospects() {
     const [sort, setSort] = useState<Sort>('score');
     const [selected, setSelected] = useState<Set<string>>(new Set());
     const [busy, setBusy] = useState(false);
+    const [refreshKey, setRefreshKey] = useState(0);
 
     const load = useCallback(async (quiet = false) => {
         if (!quiet) setLoading(true);
@@ -40,6 +43,7 @@ export default function Prospects() {
             ]);
             setProspects(list);
             setStats(funnel);
+            setRefreshKey((key) => key + 1);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to load prospects.');
         } finally {
@@ -66,8 +70,10 @@ export default function Prospects() {
     const allVisibleSelected = visible.length > 0 && visible.every((p) => selected.has(p.id));
     const toggleAll = () => setSelected(allVisibleSelected ? new Set() : new Set(visible.map((p) => p.id)));
 
-    const replace = (updated: Prospect) =>
+    const replace = (updated: Prospect) => {
         setProspects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        setRefreshKey((key) => key + 1);
+    };
 
     const handleStart = async () => {
         setBusy(true);
@@ -79,7 +85,7 @@ export default function Prospects() {
                 ? ` ${result.skipped.length} skipped: ${result.skipped.slice(0, 3).map((s) => `${s.business_name} (${s.reason})`).join('; ')}${result.skipped.length > 3 ? '…' : ''}`
                 : '';
             setNotice(`${result.queued.length} prospect${result.queued.length === 1 ? '' : 's'} queued. ` +
-                `The first email goes out in the next weekday send window, then follow-ups on day 3, 7 and 14.${skipped}`);
+                `The first email goes out in the next weekday sending window, then follow-ups on about day 3, 7 and 14.${skipped}`);
             setSelected(new Set());
             await load(true);
         } catch (err) {
@@ -94,11 +100,11 @@ export default function Prospects() {
         setNotice(null);
         try {
             const result = await stopSequences(Array.from(selected));
-            setNotice(`Paused automatic emails for ${result.paused} prospect${result.paused === 1 ? '' : 's'}.`);
+            setNotice(`Stopped the emails for ${result.paused} prospect${result.paused === 1 ? '' : 's'}.`);
             setSelected(new Set());
             await load(true);
         } catch (err) {
-            setError(err instanceof Error ? err.message : 'Could not pause.');
+            setError(err instanceof Error ? err.message : 'Could not stop the emails.');
         } finally {
             setBusy(false);
         }
@@ -109,6 +115,7 @@ export default function Prospects() {
         try {
             await deleteProspect(prospect.id);
             setProspects((prev) => prev.filter((p) => p.id !== prospect.id));
+            setRefreshKey((key) => key + 1);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Could not delete.');
         }
@@ -148,7 +155,9 @@ export default function Prospects() {
                 </button>
             </div>
 
+            <AutomationPanel refreshKey={refreshKey} onChanged={() => load(true)} />
             <StatsStrip stats={stats} />
+            <CallListPanel refreshKey={refreshKey} onChanged={() => load(true)} />
 
             {prospects.length >= PAGE_SIZE && (
                 <div role="status" className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-amber-900 text-sm">
@@ -184,13 +193,13 @@ export default function Prospects() {
                     </label>
                     <button onClick={handleStart} disabled={busy || selected.size === 0}
                         className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-600 text-white rounded-lg text-sm font-medium hover:bg-emerald-700 disabled:opacity-40">
-                        {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />} Start automatic sequence
+                        {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />} Start emails
                     </button>
                     <button onClick={handlePause} disabled={busy || selected.size === 0}
                         className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 bg-white rounded-lg text-sm text-gray-700 hover:bg-gray-50 disabled:opacity-40">
-                        <Pause className="w-4 h-4" aria-hidden="true" /> Pause
+                        <Pause className="w-4 h-4" aria-hidden="true" /> Stop emails
                     </button>
-                    <span className="text-xs text-gray-500">Only prospects with a confirmed, published email are queued; the rest are reported back. Replies arrive in your inbox: record them under Outcome so the follow-ups stop.</span>
+                    <span className="text-xs text-gray-500">Only prospects with a confirmed, published email are queued; the rest are reported back. Follow-ups stop by themselves when somebody replies. Stopping after the first email cannot be undone.</span>
                 </div>
             )}
 

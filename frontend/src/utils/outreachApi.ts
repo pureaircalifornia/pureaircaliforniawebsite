@@ -86,12 +86,6 @@ export interface ProspectStatusInfo {
     last_contacted_at?: string;
 }
 
-export interface EmailAttachment {
-    filename: string;
-    content_base64: string;
-    content_type: string;
-}
-
 export interface OutreachRecord {
     id: string;
     prospect_id: string;
@@ -154,10 +148,47 @@ export interface OutreachStats {
     }>;
     sending: { sent_last_24h: number; daily_limit: number; remaining_today: number; steps: string[] };
     readiness: {
-        email_provider: boolean; open_tracking_webhook: boolean; automation_secret: boolean;
+        email_provider: boolean; automation_secret: boolean;
         google_places: boolean; owner_alerts: boolean;
         bulk_import?: boolean; apollo?: boolean;
     };
+}
+
+/** Automatic outreach through Instantly: setup, switch, limits and health. */
+export interface Automation {
+    connected: boolean;
+    key_ready: boolean;
+    secret_ready: boolean;
+    scheduler_ready: boolean;
+    scheduler_silent: boolean;
+    mailboxes: string[];
+    test_sent_at: string | null;
+    test_sent_to?: string;
+    test_confirmed: boolean;
+    enabled: boolean;
+    daily_cap: number;
+    paused_reason: string | null;
+    blocked_reason: string | null;
+    /** Switched off here, but Instantly has not confirmed that it stopped. */
+    still_sending: boolean;
+    last_error: string | null;
+    today: { started: number; allowed: number; set_by: string; finished: boolean; note: string | null };
+    emails_per_day: number;
+    health: { contacted: number; bounced: number; opted_out: number; bounce_rate: number; opt_out_rate: number };
+}
+
+export interface CallListEntry {
+    id: string;
+    business_name: string;
+    business_category: string;
+    address?: string;
+    phone: string;
+    website?: string;
+    contact_name?: string;
+    contact_title?: string;
+    fit_score?: number;
+    last_called_at?: string;
+    reason: string;
 }
 
 export interface ImportConfig {
@@ -313,11 +344,10 @@ export async function getCallScript(prospectId: string): Promise<CallScript> {
     return json(await authFetch(`${API_BASE_URL}/lead-scanner/outreach/call-script/${encodeURIComponent(prospectId)}`));
 }
 
+/** Start the sequence with a first email that a person reviewed. */
 export async function sendOutreachEmail(data: {
     prospect_id: string; to_email: string; to_name?: string; subject: string; body: string;
-    step?: number; template_id?: string; variant?: number; continue_sequence?: boolean;
-    attachments?: EmailAttachment[];
-}): Promise<{ success: boolean; message: string; dry_run: boolean; outreach_record: OutreachRecord }> {
+}): Promise<{ success: boolean; message: string }> {
     return json(await post('/lead-scanner/outreach/send', data));
 }
 
@@ -336,6 +366,39 @@ export async function getOutreachHistory(prospectId?: string): Promise<OutreachR
 
 export async function getOutreachStats(): Promise<OutreachStats> {
     return json(await authFetch(`${API_BASE_URL}/lead-scanner/outreach/stats`));
+}
+
+// ── Automatic outreach and call list ─────────────────────────────────
+
+export async function getAutomation(): Promise<Automation> {
+    return json(await authFetch(`${API_BASE_URL}/lead-scanner/outreach/automation`));
+}
+
+export async function connectInstantly(): Promise<Automation> {
+    return json(await post('/lead-scanner/outreach/automation/connect'));
+}
+
+export async function sendAutomationTest(): Promise<Automation> {
+    return json(await post('/lead-scanner/outreach/automation/test'));
+}
+
+export async function updateAutomation(changes: { enabled?: boolean; daily_cap?: number; test_confirmed?: boolean }): Promise<Automation> {
+    return json(await authFetch(`${API_BASE_URL}/lead-scanner/outreach/automation`, {
+        method: 'PATCH', body: JSON.stringify(changes),
+    }));
+}
+
+export async function resumeAutomation(): Promise<Automation> {
+    return json(await post('/lead-scanner/outreach/automation/resume'));
+}
+
+export async function getCallList(): Promise<CallListEntry[]> {
+    return json(await authFetch(`${API_BASE_URL}/lead-scanner/outreach/call-list`));
+}
+
+export async function markCalled(prospectId: string): Promise<void> {
+    const response = await post(`/lead-scanner/outreach/call-list/${encodeURIComponent(prospectId)}/called`);
+    if (!response.ok) await fail(response);
 }
 
 // ── Bulk import (Google Maps via Apify) and Apollo ───────────────────

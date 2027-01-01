@@ -31,19 +31,6 @@ async def client(app):
         yield ac
 
 
-@pytest.fixture
-def sent(monkeypatch):
-    calls = []
-
-    async def fake_send(**kwargs):
-        calls.append(kwargs)
-        return {"success": True, "dry_run": False, "provider_id": "re_1", "message": "Email sent."}
-
-    monkeypatch.setattr(seq, "send_email", fake_send)
-    object.__setattr__(seq.get_settings(), "RESEND_API_KEY", "re_test")
-    return calls
-
-
 # ── Admin: auth ───────────────────────────────────────────────────────
 
 async def test_admin_endpoints_require_a_login(db):
@@ -141,61 +128,13 @@ async def test_enrichment_fills_blanks_but_keeps_what_a_person_entered(client, d
 
 # ── Admin: outreach ───────────────────────────────────────────────────
 
-async def test_preview_returns_copy_footer_and_whole_sequence(client, db, prospect):
+async def test_preview_returns_copy_footer_and_whole_sequence(client, db, prospect, sending):
     await db.prospects.insert_one(prospect)
     body = (await client.post("/api/lead-scanner/outreach/preview",
                               json={"prospect_id": "p1"})).json()
     assert body["step"] == 0 and body["blocked_reason"] is None
     assert "Hi Maria," in body["body"] and "PO Box 3842" in body["footer"]
     assert [s["step_name"] for s in body["sequence"]] == ["Opener", "Reason", "What you get", "Break-up"]
-
-
-async def test_send_delivers_and_starts_the_sequence(client, db, prospect, sent):
-    await db.prospects.insert_one(prospect)
-    response = await client.post("/api/lead-scanner/outreach/send", json={
-        "prospect_id": "p1", "to_email": prospect["contact_email"], "subject": "Hi",
-        "body": "Body", "template_id": "hoa.s0.v0", "variant": 0,
-        "attachments": [{"filename": "coi.pdf", "content_base64": base64.b64encode(b"pdf").decode()}]})
-    assert response.status_code == 200 and response.json()["success"]
-    assert sent[0]["attachments"][0]["filename"] == "coi.pdf"
-    stored = await db.prospects.find_one({"id": "p1"})
-    assert stored["sequence_status"] == "active" and stored["emails_sent"] == 1
-
-
-async def test_send_refuses_an_opted_out_prospect(client, db, prospect, sent):
-    await db.prospects.insert_one({**prospect, "outreach_status": "unsubscribed"})
-    response = await client.post("/api/lead-scanner/outreach/send", json={
-        "prospect_id": "p1", "to_email": prospect["contact_email"], "subject": "Hi", "body": "B"})
-    assert response.status_code == 409 and sent == []
-
-
-@pytest.mark.parametrize("attachment,code", [
-    ({"filename": "../../etc/passwd", "content_base64": "QQ=="}, 422),
-    ({"filename": "a.pdf", "content_base64": "not base64!!"}, 422),
-])
-async def test_bad_attachments_are_rejected(client, db, prospect, sent, attachment, code):
-    await db.prospects.insert_one(prospect)
-    response = await client.post("/api/lead-scanner/outreach/send", json={
-        "prospect_id": "p1", "to_email": prospect["contact_email"], "subject": "Hi",
-        "body": "B", "attachments": [attachment]})
-    assert response.status_code == code and sent == []
-
-
-async def test_queueing_takes_safe_prospects_and_explains_the_rest(client, db, prospect):
-    await db.prospects.insert_one(prospect)
-    await db.prospects.insert_one({**prospect, "id": "p2", "contact_email": None,
-                                   "public_token": "tok_2222222222222222"})
-    await db.prospects.insert_one({**prospect, "id": "p3", "outreach_status": "replied",
-                                   "public_token": "tok_3333333333333333"})
-    body = (await client.post("/api/lead-scanner/outreach/sequence/start",
-                              json={"prospect_ids": ["p1", "p2", "p3"]})).json()
-    assert body["queued"] == ["p1"]
-    assert {row["id"] for row in body["skipped"]} == {"p2", "p3"}
-    assert (await db.prospects.find_one({"id": "p1"}))["sequence_status"] == "active"
-
-    paused = (await client.post("/api/lead-scanner/outreach/sequence/stop",
-                                json={"prospect_ids": ["p1"]})).json()
-    assert paused["paused"] == 1
 
 
 async def test_stats_report_the_funnel(client, db, prospect):
@@ -211,11 +150,12 @@ async def test_stats_report_the_funnel(client, db, prospect):
     stats = (await client.get("/api/lead-scanner/outreach/stats")).json()
     assert stats["totals"]["contacted"] == 2 and stats["totals"]["booked"] == 1
     assert stats["totals"]["open_rate"] == 50.0 and stats["totals"]["booking_rate"] == 50.0
+    assert stats["totals"]["prospects"] == 2 and stats["totals"]["emails_sent"] == 2
     assert stats["by_template"][0] == {"template_id": "hoa.s0.v0", "sent": 2, "opened": 1,
                                        "replied": 1, "booked": 1, "open_rate": 50.0,
                                        "reply_rate": 50.0}
     assert stats["by_category"][0]["category"] == "hoa"
-    assert set(stats["readiness"]) >= {"email_provider", "open_tracking_webhook", "automation_secret"}
+    assert set(stats["readiness"]) >= {"email_provider", "automation_secret", "owner_alerts"}
 
 
 # ── Automation endpoint ───────────────────────────────────────────────
@@ -236,11 +176,11 @@ async def test_scheduler_endpoint_checks_the_configured_secret(client, monkeypat
     object.__setattr__(settings, "CRON_SECRET", secret)
     called = []
 
-    async def fake_run():
+    async def fake_run(_enrich):
         called.append(True)
         return {"sent": 0}
 
-    monkeypatch.setattr(outreach, "run_due_touches", fake_run)
+    monkeypatch.setattr(outreach, "run_tick", fake_run)
     assert (await client.post("/api/lead-scanner/outreach/run-drip")).status_code == 401
     assert (await client.post("/api/lead-scanner/outreach/run-drip",
                               headers={"X-Cron-Key": "wrong"})).status_code == 401

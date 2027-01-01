@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytest
 from fastapi import FastAPI
@@ -39,24 +39,6 @@ async def client(app):
 
 
 @pytest.fixture
-def sent(monkeypatch):
-    calls = []
-
-    async def fake_send(**kwargs):
-        calls.append(kwargs)
-        return {"success": True, "dry_run": False, "provider_id": f"re_{len(calls)}",
-                "message": "Email sent."}
-
-    async def no_sleep(_seconds):
-        return None
-
-    monkeypatch.setattr(seq, "send_email", fake_send)
-    monkeypatch.setattr(seq.asyncio, "sleep", no_sleep)
-    object.__setattr__(seq.get_settings(), "RESEND_API_KEY", "re_test")
-    return calls
-
-
-@pytest.fixture
 def quiet_notifications(monkeypatch):
     notified = []
 
@@ -65,143 +47,6 @@ def quiet_notifications(monkeypatch):
 
     monkeypatch.setattr(outreach_public, "send_lead_notifications", fake_notify)
     return notified
-
-
-def _due(prospect, **overrides):
-    return {**prospect, "sequence_status": "active",
-            "next_touch_at": (MONDAY_10AM_PT - timedelta(hours=1)).isoformat(), **overrides}
-
-
-# ── No double sends ───────────────────────────────────────────────────
-
-async def test_two_overlapping_runs_send_each_email_once(db, prospect, sent):
-    """A scheduler retry or a second caller must not email the same step twice."""
-    await db.prospects.insert_one(_due(prospect))
-    stale_read = await db.prospects.find_one({"id": "p1"})
-
-    first = await seq.run_due_touches(MONDAY_10AM_PT)
-    assert first["sent"] == 1
-
-    # A second run that read the prospect before the first one finished.
-    assert await seq._claim(stale_read, MONDAY_10AM_PT) is False
-    second = await seq.run_due_touches(MONDAY_10AM_PT)
-    assert second["sent"] == 0 and len(sent) == 1
-
-
-async def test_a_claimed_prospect_is_not_picked_up_by_the_next_run(db, prospect, sent, monkeypatch):
-    await db.prospects.insert_one(_due(prospect))
-    held = []
-
-    async def slow_send(**kwargs):
-        # While this send is in flight, another run starts.
-        held.append(await seq.run_due_touches(MONDAY_10AM_PT))
-        return {"success": True, "dry_run": False, "provider_id": "re_1", "message": "ok"}
-
-    monkeypatch.setattr(seq, "send_email", slow_send)
-    summary = await seq.run_due_touches(MONDAY_10AM_PT)
-    assert summary["sent"] == 1 and held[0]["sent"] == 0
-    assert len(db.outreach.documents) == 1
-
-
-async def test_a_double_click_does_not_send_twice(client, db, prospect, sent):
-    await db.prospects.insert_one(prospect)
-    payload = {"prospect_id": "p1", "to_email": prospect["contact_email"], "subject": "Hi",
-               "body": "Body", "step": 0}
-    assert (await client.post("/api/lead-scanner/outreach/send", json=payload)).status_code == 200
-    again = await client.post("/api/lead-scanner/outreach/send", json=payload)
-    assert again.status_code == 409 and len(sent) == 1
-
-
-async def test_a_record_that_always_fails_is_pushed_back_not_retried_forever(
-        db, prospect, sent, monkeypatch):
-    def broken(_prospect, _step):
-        raise RuntimeError("bad data")
-
-    monkeypatch.setattr(seq, "compose_step", broken)
-    await db.prospects.insert_one(_due(prospect))
-    for _ in range(seq.MAX_SEND_FAILURES):
-        stored = await db.prospects.find_one({"id": "p1"})
-        if stored["sequence_status"] != "active":
-            break
-        await db.prospects.update_one(
-            {"id": "p1"}, {"$set": {"next_touch_at": (MONDAY_10AM_PT - timedelta(hours=1)).isoformat()}})
-        summary = await seq.run_due_touches(MONDAY_10AM_PT)
-        assert summary["errors"] == 1
-    stored = await db.prospects.find_one({"id": "p1"})
-    assert stored["sequence_status"] == "stopped" and stored["send_failures"] == seq.MAX_SEND_FAILURES
-
-
-# ── Sequence state ────────────────────────────────────────────────────
-
-async def test_resending_an_earlier_touch_does_not_rewind_the_sequence(db, prospect, sent):
-    later = "2026-12-01T18:00:00"
-    advanced = {**prospect, "sequence_status": "active", "sequence_step": 3,
-                "outreach_status": "email_sent", "next_touch_at": later}
-    await db.prospects.insert_one(advanced)
-    await seq.deliver_touch(advanced, to_email=advanced["contact_email"],
-                            subject="s", body="b", step=0)
-    stored = await db.prospects.find_one({"id": "p1"})
-    assert stored["sequence_step"] == 3 and stored["next_touch_at"] == later
-    assert stored["sequence_status"] == "active"
-
-
-async def test_a_one_off_send_keeps_a_running_sequence_on_schedule(db, prospect, sent):
-    running = {**prospect, "sequence_status": "active", "sequence_step": 1,
-               "outreach_status": "email_sent", "next_touch_at": "2026-11-20T00:00:00"}
-    await db.prospects.insert_one(running)
-    await seq.deliver_touch(running, to_email=running["contact_email"], subject="s",
-                            body="b", step=1, continue_sequence=False)
-    stored = await db.prospects.find_one({"id": "p1"})
-    # Still active, and the next touch is timed from this send, not the stale due date.
-    assert stored["sequence_status"] == "active" and stored["sequence_step"] == 2
-    assert stored["next_touch_at"] > seq.utcnow().isoformat()
-
-
-async def test_a_dry_run_changes_nothing_about_the_prospect(db, prospect, monkeypatch):
-    async def dry(**kwargs):
-        return {"success": True, "dry_run": True, "provider_id": None, "message": "dry"}
-
-    monkeypatch.setattr(seq, "send_email", dry)
-    await db.prospects.insert_one(prospect)
-    await seq.deliver_touch(prospect, to_email=prospect["contact_email"],
-                            subject="s", body="b", step=0)
-    stored = await db.prospects.find_one({"id": "p1"})
-    assert stored["outreach_status"] == "not_contacted" and stored["emails_sent"] == 0
-    assert stored["sequence_step"] == 0 and stored["sequence_status"] == "none"
-    assert (await db.outreach.find_one({"prospect_id": "p1"}))["dry_run"] is True
-
-
-async def test_the_runner_will_not_run_without_an_email_provider(db, prospect, monkeypatch):
-    settings = seq.get_settings()
-    object.__setattr__(settings, "RESEND_API_KEY", None)
-    object.__setattr__(settings, "SENDGRID_API_KEY", None)
-    await db.prospects.insert_one(_due(prospect))
-    summary = await seq.run_due_touches(MONDAY_10AM_PT)
-    assert summary["sent"] == 0 and "provider" in summary["message"]
-    assert (await db.prospects.find_one({"id": "p1"}))["sequence_step"] == 0
-
-
-async def test_restarting_a_paused_sequence_waits_out_the_normal_gap(client, db, prospect):
-    yesterday = (seq.utcnow() - timedelta(days=1)).isoformat()
-    await db.prospects.insert_one({**prospect, "sequence_status": "paused", "sequence_step": 1,
-                                   "outreach_status": "email_sent", "emails_sent": 1,
-                                   "last_contacted_at": yesterday, "send_failures": 2})
-    body = (await client.post("/api/lead-scanner/outreach/sequence/start",
-                              json={"prospect_ids": ["p1"]})).json()
-    stored = await db.prospects.find_one({"id": "p1"})
-    assert body["queued"] == ["p1"] and stored["send_failures"] == 0
-    # Touch 2 is due three days after touch 1, so roughly two days from now.
-    assert stored["next_touch_at"] > (seq.utcnow() + timedelta(days=1)).isoformat()
-
-
-async def test_starting_an_already_running_sequence_does_not_reset_it(client, db, prospect):
-    due = "2026-12-01T18:00:00"
-    await db.prospects.insert_one({**prospect, "sequence_status": "active", "sequence_step": 2,
-                                   "next_touch_at": due})
-    body = (await client.post("/api/lead-scanner/outreach/sequence/start",
-                              json={"prospect_ids": ["p1"]})).json()
-    assert body["queued"] == [] and body["skipped"][0]["reason"] == "Already in the sequence."
-    assert (await db.prospects.find_one({"id": "p1"}))["next_touch_at"] == due
 
 
 # ── Records saved by the previous scanner ─────────────────────────────
@@ -218,36 +63,14 @@ async def test_a_contact_from_the_old_scanner_must_be_rechecked_before_sending(d
     legacy = _legacy(prospect)
     reason = await seq.check_sendable(legacy, legacy["contact_email"])
     assert reason and "old scanner" in reason
-    # Re-enriching, or a person re-saving the address, clears the block.
+    # Reading their website is not enough by itself: the address has to be on it.
     assert await seq.check_sendable({**legacy, "enriched_at": "2026-11-22T00:00:00",
-                                     "found_emails": []}, legacy["contact_email"]) is None
+                                     "found_emails": []}, legacy["contact_email"])
+    assert await seq.check_sendable(
+        {**legacy, "found_emails": [{"email": legacy["contact_email"], "source": "homepage"}]},
+        legacy["contact_email"]) is None
     assert await seq.check_sendable({**legacy, "contact_email_confirmed": True},
                                     legacy["contact_email"]) is None
-
-
-async def test_a_record_without_a_token_gets_one_before_any_email(client, db, prospect, sent):
-    legacy = _legacy(prospect, contact_email_confirmed=True)
-    await db.prospects.insert_one(legacy)
-
-    preview = (await client.post("/api/lead-scanner/outreach/preview",
-                                 json={"prospect_id": "p1"})).json()
-    token = (await db.prospects.find_one({"id": "p1"}))["public_token"]
-    assert len(token) == 32
-    assert f"/free-inspection/?t={token}" in preview["body"]
-    assert f"/unsubscribe/?t={token}" in preview["footer"]
-
-    await client.post("/api/lead-scanner/outreach/send", json={
-        "prospect_id": "p1", "to_email": legacy["contact_email"],
-        "subject": preview["subject"], "body": preview["body"]})
-    assert sent[0]["unsubscribe_token"] == token
-
-
-async def test_the_runner_mints_a_token_for_a_queued_legacy_record(db, prospect, sent):
-    legacy = _legacy(prospect, contact_email_confirmed=True)
-    await db.prospects.insert_one(_due(legacy, sequence_step=0))
-    await seq.run_due_touches(MONDAY_10AM_PT)
-    token = (await db.prospects.find_one({"id": "p1"}))["public_token"]
-    assert sent[0]["unsubscribe_token"] == token and f"?t={token}" in sent[0]["body"]
 
 
 async def test_legacy_record_lists_without_error(client, db, prospect):

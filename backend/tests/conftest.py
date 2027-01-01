@@ -51,3 +51,33 @@ def prospect():
         "sequence_step": 0,
         "public_token": "tok_abcdefghijklmnop",
     }
+
+
+INSTANTLY_SECRET = "a-long-random-instantly-secret-01"
+
+
+@pytest.fixture
+def instantly_api(monkeypatch):
+    """Instantly connected with a valid key, answered by an in-memory stand-in."""
+    from app.services import instantly
+    from tests.fake_instantly import FakeInstantly
+
+    fake = FakeInstantly()
+    monkeypatch.setattr(instantly, "_request", fake.request)
+    settings = get_settings()
+    object.__setattr__(settings, "INSTANTLY_API_KEY", "test-key")
+    object.__setattr__(settings, "INSTANTLY_WEBHOOK_SECRET", INSTANTLY_SECRET)
+    return fake
+
+
+@pytest.fixture
+async def sending(db, instantly_api):
+    """Everything set up, tested and switched on."""
+    from app.services import outreach_automation as automation
+    from app.services.outreach_state import update_state
+    from app.services.outreach_sequence import utcnow
+
+    await automation.connect(utcnow())
+    await update_state(test_sent_at="2026-12-01T00:00:00", test_confirmed_at="2026-12-01T00:00:00",
+                       enabled=True)
+    return instantly_api

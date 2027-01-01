@@ -3,35 +3,31 @@ Outreach Router (admin)
 Preview, send and automate the email sequence; report what is working.
 Shares the /lead-scanner prefix so existing admin URLs keep working.
 """
-import base64
-import binascii
 import hmac
 import logging
 from collections import defaultdict
 from typing import List, Optional
 
-from datetime import datetime, timedelta
-
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from ..config import get_settings
 from ..core.dependencies import get_current_user
 from ..database import get_outreach_collection, get_prospects_collection
-from ..models.prospect import (
-    BusinessCategory, SEQUENCE_STOP_STATUSES, SUPPRESSED_STATUSES, SequenceStatus,
-)
-from ..services.email_outreach import (
-    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, footer_text, get_all_templates,
-    get_email_template,
-)
+from ..models.prospect import BusinessCategory, SUPPRESSED_STATUSES, SequenceStatus
+from ..services.email_outreach import footer_text, get_all_templates, get_email_template
+from ..services.instantly import InstantlyError
+from ..services.outreach_automation import run_tick
 from ..services.outreach_composer import (
-    STEP_GAP_DAYS, STEP_NAMES, TOTAL_STEPS, call_script, compose_sequence, compose_step,
+    STEP_NAMES, TOTAL_STEPS, call_script, compose_sequence, compose_step,
 )
 from ..services.outreach_sequence import (
-    check_sendable, deliver_touch, emails_sent_last_24h, ensure_public_token,
-    has_email_provider, recently_sent, run_due_touches, utcnow,
+    check_start, clean_up_sender_quietly, emails_sent_last_24h, ensure_public_token,
+    start_sequence, stop_sequence,
 )
+from ..services.outreach_state import emails_per_day, get_state, setup_blocker
+from ..services.subject_testing import BOOKED, REPLIED, opening_results
+from .lead_scanner import enrich_prospect
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/lead-scanner", tags=["Outreach"])
@@ -84,8 +80,7 @@ async def preview_email(request: ComposeEmailRequest,
         },
         **composed,
         "footer": footer_text(prospect.get("public_token")),
-        "blocked_reason": await check_sendable(prospect, to_email) if to_email else
-        "Add a contact email first.",
+        "blocked_reason": await check_start(prospect, to_email, await get_state()),
         "sequence": [
             {"step": item["step"], "step_name": item["step_name"], "subject": item["subject"]}
             for item in compose_sequence(prospect)
@@ -101,32 +96,12 @@ async def get_call_script(prospect_id: str, current_user: dict = Depends(get_cur
 
 # ── Send ──────────────────────────────────────────────────────────────
 
-class EmailAttachment(BaseModel):
-    filename: str = Field(..., min_length=1, max_length=200)
-    # 7 MB of file is about 9.4 MB of base64; refuse anything longer unparsed.
-    content_base64: str = Field(..., max_length=10_000_000)
-    content_type: Optional[str] = Field(None, max_length=120)
-
-    @field_validator("filename")
-    @classmethod
-    def no_path_or_control_chars(cls, value: str) -> str:
-        if any(char in value for char in "/\\\r\n\0"):
-            raise ValueError("Attachment filename must not contain a path")
-        return value
-
-
 class SendEmailRequest(BaseModel):
     prospect_id: str
     to_email: EmailStr
     to_name: Optional[str] = Field(None, max_length=100)
     subject: str = Field(..., min_length=1, max_length=200)
     body: str = Field(..., min_length=1, max_length=10000)
-    step: Optional[int] = Field(None, ge=0, lt=TOTAL_STEPS)
-    template_id: Optional[str] = Field(None, max_length=80)
-    variant: Optional[int] = Field(None, ge=0, le=20)
-    # Schedule the remaining touches automatically after this one.
-    continue_sequence: bool = True
-    attachments: List[EmailAttachment] = Field(default_factory=list, max_length=MAX_ATTACHMENTS)
 
     @field_validator("subject", "body")
     @classmethod
@@ -136,57 +111,23 @@ class SendEmailRequest(BaseModel):
         return value.strip()
 
 
-def _validated_attachments(attachments: List[EmailAttachment]) -> List[dict]:
-    total = 0
-    validated = []
-    for attachment in attachments:
-        try:
-            total += len(base64.b64decode(attachment.content_base64, validate=True))
-        except (binascii.Error, ValueError):
-            raise HTTPException(status_code=422,
-                                detail=f"{attachment.filename} is not valid base64.")
-        validated.append(attachment.model_dump())
-    if total > MAX_ATTACHMENT_BYTES:
-        raise HTTPException(status_code=413, detail="Attachments exceed the 7 MB total limit.")
-    return validated
-
-
 @router.post("/outreach/send", response_model=dict)
 async def send_outreach_email(request: SendEmailRequest,
                               current_user: dict = Depends(get_current_user)):
-    """Send one reviewed email. Refuses suppressed, bounced or unverified addresses."""
+    """Start one business with a first email a person reviewed; the follow-ups are ours."""
     prospect = await _get_prospect_or_404(request.prospect_id)
-    to_email = str(request.to_email).lower()
-
-    blocked = await check_sendable(prospect, to_email)
-    if blocked:
-        code = 429 if "Daily limit" in blocked else 409
-        raise HTTPException(status_code=code, detail=blocked)
-
-    step = request.step
-    if step is None:
-        step = min(int(prospect.get("sequence_step") or 0), TOTAL_STEPS - 1)
-
-    if await recently_sent(request.prospect_id, step):
-        raise HTTPException(
-            status_code=409,
-            detail="This email was already sent to them a moment ago. Nothing was sent again.")
-
-    logger.info("Outreach send: user=%s prospect=%s step=%s",
-                current_user.get("email"), request.prospect_id, step)
-    result, record = await deliver_touch(
-        {**prospect, "contact_name": request.to_name or prospect.get("contact_name")},
-        to_email=to_email, subject=request.subject, body=request.body, step=step,
-        template_id=request.template_id, variant=request.variant,
-        attachments=_validated_attachments(request.attachments),
-        sent_by=current_user.get("email"), continue_sequence=request.continue_sequence,
-    )
-    return {
-        "success": result["success"],
-        "message": result["message"],
-        "dry_run": result.get("dry_run", False),
-        "outreach_record": record,
-    }
+    try:
+        refused = await start_sequence(
+            {**prospect, "contact_name": request.to_name or prospect.get("contact_name")},
+            to_email=str(request.to_email),
+            first_email={"subject": request.subject, "body": request.body},
+            started_by=current_user.get("email"))
+    except InstantlyError as exc:
+        raise HTTPException(status_code=502, detail=exc.detail)
+    if refused:
+        raise HTTPException(status_code=409, detail=refused)
+    return {"success": True,
+            "message": "Queued. The first email goes out in the next weekday sending window."}
 
 
 # ── Sequence control ──────────────────────────────────────────────────
@@ -199,77 +140,46 @@ class ProspectIdsRequest(BaseModel):
 async def start_sequences(request: ProspectIdsRequest,
                           current_user: dict = Depends(get_current_user)):
     """
-    Queue prospects for the automated sequence. The first email goes out on the
-    next runner pass inside the send window; follow-ups are scheduled from there.
-    Prospects without a safe address are reported back, not queued.
+    Start the four-email sequence for these businesses, as far as today's limit
+    allows. The rest are reported back with the reason.
     """
-    collection = get_prospects_collection()
-    now = utcnow()
     queued, skipped = [], []
-    cursor = collection.find({"id": {"$in": request.prospect_ids}})
-    for prospect in await cursor.to_list(length=len(request.prospect_ids)):
-        name = prospect.get("business_name")
-        to_email = prospect.get("contact_email")
-        step = int(prospect.get("sequence_step") or 0)
-        if prospect.get("sequence_status") == SequenceStatus.active.value:
-            skipped.append({"id": prospect["id"], "business_name": name,
-                            "reason": "Already in the sequence."})
+    stats = await opening_results()
+    for prospect_id in dict.fromkeys(request.prospect_ids):
+        # Read one at a time: starting many takes a while, and somebody may
+        # answer, or the switch be turned off, in the meantime.
+        prospect = await get_prospects_collection().find_one({"id": prospect_id})
+        if not prospect:
             continue
-        if not to_email:
-            skipped.append({"id": prospect["id"], "business_name": name,
-                            "reason": "No contact email yet."})
-            continue
-        if prospect.get("outreach_status") in SEQUENCE_STOP_STATUSES:
-            skipped.append({"id": prospect["id"], "business_name": name,
-                            "reason": "Already replied, booked or opted out."})
-            continue
-        if step >= TOTAL_STEPS:
-            skipped.append({"id": prospect["id"], "business_name": name,
-                            "reason": "Sequence already finished."})
-            continue
-        blocked = await check_sendable(prospect, to_email)
-        if blocked and "Daily limit" not in blocked:
-            skipped.append({"id": prospect["id"], "business_name": name, "reason": blocked})
-            continue
-        await ensure_public_token(prospect)
-        await collection.update_one(
-            {"id": prospect["id"]},
-            {"$set": {"sequence_status": SequenceStatus.active.value,
-                      "sequence_step": step, "send_failures": 0,
-                      "next_touch_at": _resume_at(prospect, step, now).isoformat(),
-                      "updated_at": now.isoformat()}},
-        )
-        queued.append(prospect["id"])
+        try:
+            refused = await start_sequence(prospect, opening_stats=stats,
+                                           started_by=current_user.get("email"))
+        except InstantlyError as exc:
+            refused = exc.detail
+            if exc.account_problem:
+                # Every other one would fail the same way.
+                skipped.append({"id": prospect["id"],
+                                "business_name": prospect.get("business_name"), "reason": refused})
+                break
+        if refused:
+            skipped.append({"id": prospect["id"], "business_name": prospect.get("business_name"),
+                            "reason": refused})
+        else:
+            queued.append(prospect["id"])
     return {"queued": queued, "skipped": skipped}
 
 
-def _resume_at(prospect: dict, step: int, now: datetime) -> datetime:
-    """
-    When a (re)started sequence should send next. A fresh prospect goes out in
-    the next window; one that already received a touch waits out the normal
-    gap from that email, so pausing and restarting never sends two days early.
-    """
-    last = prospect.get("last_contacted_at")
-    if step == 0 or not last:
-        return now
-    try:
-        due = datetime.fromisoformat(str(last)) + timedelta(days=STEP_GAP_DAYS[step])
-    except ValueError:
-        return now
-    return max(now, due)
-
-
 @router.post("/outreach/sequence/stop", response_model=dict)
-async def stop_sequences(request: ProspectIdsRequest,
+async def stop_sequences(request: ProspectIdsRequest, background_tasks: BackgroundTasks,
                          current_user: dict = Depends(get_current_user)):
-    """Pause automated follow-ups for these prospects."""
-    result = await get_prospects_collection().update_many(
-        {"id": {"$in": request.prospect_ids},
-         "sequence_status": SequenceStatus.active.value},
-        {"$set": {"sequence_status": SequenceStatus.paused.value, "next_touch_at": None,
-                  "updated_at": utcnow().isoformat()}},
-    )
-    return {"paused": result.modified_count}
+    """Stop the remaining emails for these businesses."""
+    active = await get_prospects_collection().find(
+        {"id": {"$in": request.prospect_ids}, "sequence_status": SequenceStatus.active.value},
+        {"_id": 0, "id": 1}).to_list(length=len(request.prospect_ids))
+    for prospect in active:
+        await stop_sequence(prospect["id"], sequence_status=SequenceStatus.paused)
+    background_tasks.add_task(clean_up_sender_quietly)
+    return {"paused": len(active)}
 
 
 # ── History & stats ───────────────────────────────────────────────────
@@ -281,6 +191,8 @@ async def get_outreach_history(
     current_user: dict = Depends(get_current_user),
 ):
     query = {"prospect_id": prospect_id} if prospect_id else {}
+    # Only emails that went out (or failed); planned ones are not history yet.
+    query["status"] = {"$nin": ["scheduled", "cancelled", "replaced"]}
     cursor = get_outreach_collection().find(query, {"_id": 0}).sort("sent_at", -1).limit(limit)
     return await cursor.to_list(length=limit)
 
@@ -289,24 +201,17 @@ def _rate(part: int, whole: int) -> float:
     return round(100 * part / whole, 1) if whole else 0.0
 
 
-REPLIED = {"replied", "interested", "not_interested", "meeting_scheduled", "converted"}
-BOOKED = {"meeting_scheduled", "converted"}
-
-
 @router.get("/outreach/stats", response_model=dict)
 async def get_outreach_stats(current_user: dict = Depends(get_current_user)):
     """The funnel from email sent to inspection booked, overall and by segment."""
     settings = get_settings()
-    prospects = await get_prospects_collection().find(
-        {}, {"_id": 0, "id": 1, "business_category": 1, "outreach_status": 1,
-             "emails_sent": 1, "opened_at": 1, "clicked_at": 1, "contact_email": 1,
-             "sequence_status": 1}).to_list(length=5000)
-    records = await get_outreach_collection().find(
-        {"status": {"$ne": "failed"}, "dry_run": {"$ne": True}},
-        {"_id": 0, "prospect_id": 1, "template_id": 1, "step": 1,
-         "opened_at": 1, "clicked_at": 1}).to_list(length=20000)
-
-    by_id = {p["id"]: p for p in prospects}
+    collection = get_prospects_collection()
+    # Imports can hold tens of thousands of businesses. Only the ones written to
+    # matter for the funnel; the rest are counted, not read.
+    prospects = await collection.find(
+        {"emails_sent": {"$gt": 0}},
+        {"_id": 0, "id": 1, "business_category": 1, "outreach_status": 1,
+         "emails_sent": 1, "opened_at": 1, "clicked_at": 1}).to_list(length=20000)
 
     def tally(group: List[dict]) -> dict:
         contacted = [p for p in group if p.get("emails_sent", 0) > 0]
@@ -324,28 +229,20 @@ async def get_outreach_stats(current_user: dict = Depends(get_current_user)):
     for prospect in prospects:
         categories[prospect.get("business_category", "other")].append(prospect)
 
-    # Which opening email earns replies: group first-touch sends by template.
-    templates = defaultdict(lambda: {"sent": 0, "opened": 0, "replied": 0, "booked": 0})
-    for record in records:
-        if record.get("step") != 0 or not record.get("template_id"):
-            continue
-        bucket = templates[record["template_id"]]
-        bucket["sent"] += 1
-        bucket["opened"] += 1 if record.get("opened_at") else 0
-        status = by_id.get(record["prospect_id"], {}).get("outreach_status")
-        bucket["replied"] += 1 if status in REPLIED else 0
-        bucket["booked"] += 1 if status in BOOKED else 0
-
+    templates = await opening_results()
+    state = await get_state()
+    limit = emails_per_day(state)
     sent_24h = await emails_sent_last_24h()
     return {
         "totals": {
-            "prospects": len(prospects),
-            "with_email": sum(1 for p in prospects if p.get("contact_email")),
-            "in_sequence": sum(1 for p in prospects
-                               if p.get("sequence_status") == SequenceStatus.active.value),
-            "emails_sent": len(records),
-            "suppressed": sum(1 for p in prospects
-                              if p.get("outreach_status") in SUPPRESSED_STATUSES),
+            "prospects": await collection.count_documents({}),
+            "with_email": await collection.count_documents({"contact_email": {"$nin": [None, ""]}}),
+            "in_sequence": await collection.count_documents(
+                {"sequence_status": SequenceStatus.active.value}),
+            "emails_sent": await get_outreach_collection().count_documents(
+                {"status": "sent", "dry_run": {"$ne": True}}),
+            "suppressed": await collection.count_documents(
+                {"outreach_status": {"$in": list(SUPPRESSED_STATUSES)}}),
             **tally(prospects),
         },
         "by_category": sorted(
@@ -359,14 +256,13 @@ async def get_outreach_stats(current_user: dict = Depends(get_current_user)):
             key=lambda row: row["sent"], reverse=True),
         "sending": {
             "sent_last_24h": sent_24h,
-            "daily_limit": settings.OUTREACH_DAILY_LIMIT,
-            "remaining_today": max(0, settings.OUTREACH_DAILY_LIMIT - sent_24h),
+            "daily_limit": limit,
+            "remaining_today": max(0, limit - sent_24h),
             "steps": list(STEP_NAMES),
         },
         # What has to be configured for each part of the system to work.
         "readiness": {
-            "email_provider": has_email_provider(),
-            "open_tracking_webhook": bool(settings.RESEND_WEBHOOK_SECRET),
+            "email_provider": setup_blocker(state) is None,
             "automation_secret": len(settings.CRON_SECRET or "") >= MIN_CRON_SECRET_LENGTH,
             "google_places": bool(settings.GOOGLE_PLACES_API_KEY),
             "owner_alerts": bool(settings.OWNER_NOTIFY_EMAIL),
@@ -384,8 +280,8 @@ MIN_CRON_SECRET_LENGTH = 24
 @router.post("/outreach/run-drip", response_model=dict)
 async def run_drip_campaign(x_cron_key: Optional[str] = Header(None)):
     """
-    Send every sequence email that is due. Called by a scheduler every 15-30
-    minutes. Authorised by a shared secret sent in the X-Cron-Key header; it is
+    Do the next slice of the daily outreach work. Called by a scheduler every
+    15 minutes. Authorised by a shared secret sent in the X-Cron-Key header; it is
     never accepted in the URL, where it would end up in access logs. There is
     no built-in default, so an unconfigured server refuses to run.
     """
@@ -401,4 +297,4 @@ async def run_drip_campaign(x_cron_key: Optional[str] = Header(None)):
     supplied = x_cron_key or ""
     if not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Unauthorized")
-    return await run_due_touches()
+    return await run_tick(enrich_prospect)

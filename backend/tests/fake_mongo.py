@@ -9,6 +9,10 @@ from typing import Any, Dict, List, Optional
 
 def _matches(document: dict, query: dict) -> bool:
     for key, condition in query.items():
+        if key == "$or":
+            if not any(_matches(document, option) for option in condition):
+                return False
+            continue
         value = document.get(key)
         if isinstance(condition, dict) and any(k.startswith("$") for k in condition):
             for operator, operand in condition.items():

@@ -8,7 +8,7 @@ import { getCallScript, type CallScript, type OutreachStatus, type Prospect } fr
 import { OUTCOMES, dialable } from './constants';
 
 interface Props {
-    prospect: Prospect;
+    prospect: Pick<Prospect, 'id' | 'business_name' | 'contact_name' | 'phone'>;
     onClose: () => void;
     onOutcome: (status: OutreachStatus) => Promise<void>;
 }

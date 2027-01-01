@@ -82,6 +82,23 @@ def _subject(playbook: Playbook, prospect: dict, step: int, variant: int, busine
     return template.format(business=business)
 
 
+def _playbook_for(prospect: dict) -> Playbook:
+    try:
+        return get_playbook(BusinessCategory(prospect.get("business_category", "other")))
+    except ValueError:
+        return get_playbook(BusinessCategory.other)
+
+
+def _template_id(playbook: Playbook, step: int, variant: int) -> str:
+    return f"{playbook.key}.s{step}.v{variant}"
+
+
+def opening_template_ids(prospect: dict) -> List[str]:
+    """Every version of the first email this prospect could get."""
+    playbook = _playbook_for(prospect)
+    return [_template_id(playbook, 0, variant) for variant in range(len(playbook.subjects))]
+
+
 def compose_step(prospect: dict, step: int) -> Dict:
     """
     Compose one touch of the sequence for a prospect.
@@ -92,16 +109,15 @@ def compose_step(prospect: dict, step: int) -> Dict:
     if not 0 <= step < TOTAL_STEPS:
         raise ValueError(f"step must be 0..{TOTAL_STEPS - 1}")
 
-    try:
-        category = BusinessCategory(prospect.get("business_category", "other"))
-    except ValueError:
-        category = BusinessCategory.other
-    playbook = get_playbook(category)
+    playbook = _playbook_for(prospect)
     persona = persona_for_title(prospect.get("contact_title"))
     business = clean_business_name(prospect.get("business_name", "")) or "your property"
     prospect_id = str(prospect.get("id") or prospect.get("business_name") or "")
 
     variant = pick_variant(prospect_id, step, 2 if step else len(playbook.subjects))
+    if step == 0 and isinstance(prospect.get("opening_variant"), int):
+        # Chosen from reply rates; see subject_testing.
+        variant = prospect["opening_variant"] % len(playbook.subjects)
     # Touch 1 and touch 3 both close on a no-oriented question; use a different
     # one each time so the third email does not repeat the first.
     first_ask = pick_variant(prospect_id, 10, len(playbook.no_asks))
@@ -162,7 +178,7 @@ def compose_step(prospect: dict, step: int) -> Dict:
         "step": step,
         "step_name": STEP_NAMES[step],
         "variant": variant,
-        "template_id": f"{playbook.key}.s{step}.v{variant}",
+        "template_id": _template_id(playbook, step, variant),
         "persona": persona.key if persona else None,
     }
 
@@ -174,11 +190,7 @@ def compose_sequence(prospect: dict) -> List[Dict]:
 
 def call_script(prospect: dict) -> Dict:
     """A phone script for calling the prospect, in the same voice as the emails."""
-    try:
-        category = BusinessCategory(prospect.get("business_category", "other"))
-    except ValueError:
-        category = BusinessCategory.other
-    playbook = get_playbook(category)
+    playbook = _playbook_for(prospect)
     persona = persona_for_title(prospect.get("contact_title"))
     business = clean_business_name(prospect.get("business_name", "")) or "your property"
     name = first_name(prospect.get("contact_name"))

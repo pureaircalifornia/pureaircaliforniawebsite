@@ -77,7 +77,7 @@ export const PIPELINE_FILTERS: Array<{ key: PipelineFilter; label: string; test:
     { key: 'ready', label: 'Ready to email', test: (p) => !!p.contact_email && p.outreach_status === 'not_contacted' && p.sequence_status !== 'active' },
     { key: 'needs_email', label: 'Needs an email', test: (p) => !p.contact_email && !CLOSED.includes(p.outreach_status) },
     { key: 'sequence', label: 'In sequence', test: (p) => p.sequence_status === 'active' },
-    { key: 'engaged', label: 'Opened or clicked', test: (p) => p.outreach_status === 'email_opened' || p.outreach_status === 'link_clicked' },
+    { key: 'engaged', label: 'Clicked', test: (p) => p.outreach_status === 'email_opened' || p.outreach_status === 'link_clicked' },
     { key: 'answered', label: 'Replied', test: (p) => ANSWERED.includes(p.outreach_status) },
     { key: 'booked', label: 'Booked', test: (p) => BOOKED.includes(p.outreach_status) },
     { key: 'closed', label: 'Closed', test: (p) => CLOSED.includes(p.outreach_status) },

@@ -1,9 +1,9 @@
 """
 Webhooks
 
-Resend delivery events drive the open, bounce and complaint tracking for
-outreach. Every request must carry a valid Svix signature: without that check
-anyone could post fake events and mark prospects as bounced or unsubscribed.
+Instantly reports every outreach email, reply, bounce and opt-out. Resend
+reports the same for the customer mail it carries. Both must prove who they
+are: otherwise anyone could post fake events and mark prospects as bounced.
 """
 import base64
 import binascii
@@ -19,6 +19,8 @@ from fastapi import APIRouter, HTTPException, Request
 from ..config import get_settings
 from ..database import get_outreach_collection, get_prospects_collection
 from ..models.prospect import OutreachStatus
+from ..services.instantly import WEBHOOK_HEADER, webhook_secret_ready
+from ..services.outreach_events import apply_event
 from ..services.outreach_sequence import mark_engaged, stop_sequence, suppress, utcnow
 
 logger = logging.getLogger(__name__)
@@ -89,6 +91,35 @@ async def _find_prospect(record: Optional[dict], data: dict) -> Optional[dict]:
     return None
 
 
+def _parse_object(body: bytes) -> dict:
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    return payload
+
+
+@router.post("/instantly")
+async def instantly_webhook(request: Request):
+    """Record outreach emails sent, replies, bounces and opt-outs."""
+    if not webhook_secret_ready():
+        # Fail closed: an open endpoint would let anyone forge events.
+        raise HTTPException(status_code=503, detail="Webhook secret is not configured")
+    # Instantly does not sign its requests; it repeats the secret we gave it.
+    supplied = request.headers.get(WEBHOOK_HEADER, "")
+    expected = get_settings().INSTANTLY_WEBHOOK_SECRET
+    if not hmac.compare_digest(supplied.encode("utf-8", "replace"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    payload = _parse_object(await _read_body(request))
+    event_type = payload.get("event_type")
+    if not isinstance(event_type, str):
+        return {"status": "ignored"}
+    return {"status": await apply_event(event_type, payload)}
+
+
 @router.post("/resend")
 async def resend_webhook(request: Request):
     """Record delivery, open, click, bounce and complaint events from Resend."""
@@ -106,13 +137,7 @@ async def resend_webhook(request: Request):
             body):
         raise HTTPException(status_code=401, detail="Invalid signature")
 
-    try:
-        payload = json.loads(body)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload")
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Invalid JSON payload")
-
+    payload = _parse_object(body)
     event_type = payload.get("type")
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     field = EVENT_FIELDS.get(event_type) if isinstance(event_type, str) else None
